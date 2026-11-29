@@ -1,4 +1,4 @@
-# RExt 插件分发、安装与加载方案 v0.5
+# RExt 插件分发、安装与加载方案 v0.6
 
 > 状态：评审草案  
 > 范围：Workshop、`.rextpkg`、工具箱安装、Manifest、EXE 补丁和 RExtCore 子插件加载  
@@ -35,7 +35,7 @@ Workshop 项目（订阅、下载）
             │
             ▼
 修改后的 rwr_game.exe
-  └─ RExtPlugins/RExtCore/plugins_extra.cfg
+  └─ RExtPlugins/RExtCore/ogre_init.cfg
        └─ RExtCore
             ├─ 校验当前 EXE SectionFingerprint
             ├─ 按 plugins.yaml 的 enabled 顺序读取子插件
@@ -101,7 +101,7 @@ payload/
     RExtCore/
       RExtCore.dll
       manifest.yaml
-      plugins_extra.cfg
+      ogre_init.cfg
     SubPlugins/
       IMExt/
         IMExt.dll
@@ -110,13 +110,20 @@ payload/
       UTF8Ext/
         UTF8Ext.dll
         manifest.yaml
-    config/
+    Configs/
       RExtCore/
         <默认配置>
       IMExt/
         <默认配置>
       UTF8Ext/
         <默认配置>
+    Logs/
+      RExtCore/
+        RExtCore.log
+      IMExt/
+        IMExt.log
+      UTF8Ext/
+        UTF8Ext.log
     plugins.yaml
     .rext-manager/
       state.yaml
@@ -128,24 +135,27 @@ payload/
       logs/
 ```
 
+`RExtPlugins/Configs`和 `RExtPlugins/Logs`都按插件 ID 建立一级子目录。`Configs`保存用户配置，`Logs`保存插件运行期日志；两者都不进入 `.rextpkg`载荷，也不参与 Manifest 文件校验。`.rext-manager/logs`只保存工具箱自身日志，不能与插件日志目录混用。
+
 安装映射：
 
 - RExtCore 的 `payload/plugin/*`安装到 `RExtPlugins/RExtCore/`。
 - 子插件的 `payload/plugin/*`安装到 `RExtPlugins/SubPlugins/<name>/`。
 - 包根目录的 `manifest.yaml`复制到对应插件代码目录中；安装器只允许回填 RExtCore 的 `patchedSectionFingerprint`。
-- 任意插件的 `payload/config/*`安装到 `RExtPlugins/config/<name>/`。
+- 任意插件的 `payload/config/*`安装到 `RExtPlugins/Configs/<name>/`。
+- 每个插件的运行期日志写到 `RExtPlugins/Logs/<name>/`；日志目录不属于包载荷，也不参与 Manifest 文件校验。
 - `payload/game_files/*`安装到 Manifest 指定的游戏相对路径。
 - `payload/game_files/*`禁止覆盖 `rwr_game.exe`和安装器管理的控制文件。
 - 用户修改后的配置不参与运行期完整性判断，更新时默认不覆盖用户修改。
 
 ## 5. 加载器配置
 
-### 5.1 `plugins_extra.cfg`
+### 5.1 `ogre_init.cfg`
 
 该文件位于 RExtCore 目录内：
 
 ```text
-RExtPlugins/RExtCore/plugins_extra.cfg
+RExtPlugins/RExtCore/ogre_init.cfg
 ```
 
 内容：
@@ -155,9 +165,9 @@ PluginFolder=.\RExtPlugins\RExtCore
 Plugin=RExtCore
 ```
 
-`PluginFolder`按游戏进程工作目录解析，不能假设它相对 `plugins_extra.cfg`自身目录解析。修改后的 EXE 直接写入 `.\RExtPlugins\RExtCore\plugins_extra.cfg`。当前已确认原 EXE 有足够空间进行定长覆盖，因此不设计追加或插入协议。
+`PluginFolder`按游戏进程工作目录解析，不能假设它相对 `ogre_init.cfg`自身目录解析。修改后的 EXE 直接写入 `.\RExtPlugins\RExtCore\ogre_init.cfg`。当前已确认原 EXE 有足够空间进行定长覆盖，因此不设计追加或插入协议。
 
-`plugins_extra.cfg`是工具箱生成的固定控制文件，不属于任何包载荷，也不允许插件通过 `gameFiles`覆盖。
+`ogre_init.cfg`是工具箱生成的固定控制文件，不属于任何包载荷，也不允许插件通过 `gameFiles`覆盖。
 
 ### 5.2 `plugins.yaml`
 
@@ -166,14 +176,14 @@ Plugin=RExtCore
 ```yaml
 # 仅列出需要加载的子插件；顺序就是实际加载顺序。
 enabled:
-  - IMExt
   - UTF8Ext
+  - IMExt
 ```
 
 规则：
 
 - 工具箱是唯一写入者，RExtCore 只读。
-- `RExtCore`不写入列表，它由 `plugins_extra.cfg`先行加载。
+- `RExtCore`不写入列表，它由 `ogre_init.cfg`先行加载。
 - 列表顺序就是子插件 DLL 的加载顺序。
 - 有确定依赖时，工具箱按依赖关系生成顺序。
 - 没有依赖约束时，用户可以任意调整顺序，工具箱保留该顺序。
@@ -277,7 +287,7 @@ files:
   gameFiles: []
   config:
     - path: payload/config/enhanced_ux.yaml
-      target: RExtPlugins/config/EnhancedUX/enhanced_ux.yaml
+      target: RExtPlugins/Configs/EnhancedUX/enhanced_ux.yaml
       sha256: "<64 位十六进制>"
 ```
 
@@ -292,9 +302,9 @@ files:
 ```
 
 - `plugin`目标必须位于 `RExtPlugins/RExtCore/`或 `RExtPlugins/SubPlugins/<name>/`。
-- `config`目标必须位于 `RExtPlugins/config/<name>/`。
+- `config`目标必须位于 `RExtPlugins/Configs/<name>/`。
 - `gameFiles`目标位于游戏根目录，但不能覆盖 `rwr_game.exe`。
-- `gameFiles`不能写入 `plugins_extra.cfg`、`plugins.yaml`、`.rext-manager/**`、`RExtCore/**`或其他插件目录。
+- `gameFiles`不能写入 `ogre_init.cfg`、`plugins.yaml`、`.rext-manager/**`、`RExtCore/**`或其他插件目录。
 - 所有安装目标都做大小写不敏感冲突检查。
 
 ### 6.6 名称即 ID
@@ -509,10 +519,11 @@ RExtCore 和子插件共用以下事务骨架：
 6. 写入 `OriginalSha256`、`SectionFingerprint`、`GameVersion`、`PatchedTimestamp`四个 Tag。
 7. 计算修改后 EXE 的节区指纹，回填安装目录 Manifest 的 `patchedSectionFingerprint`。
 8. 安装 RExtCore DLL 到 `RExtPlugins/RExtCore/`。
-9. 按 9.13 的配置策略安装 `payload/config/*`到 `RExtPlugins/config/RExtCore/`。
-10. 生成 `RExtPlugins/RExtCore/plugins_extra.cfg`。
-11. 首次安装时创建空的 `RExtPlugins/plugins.yaml`；重装时保留现有 `enabled`列表。
-12. 提交 EXE、Core 目录、Manifest 和控制文件，标记 RExtCore `installed + active`。
+9. 按 9.13 的配置策略安装 `payload/config/*`到 `RExtPlugins/Configs/RExtCore/`。
+10. 创建 `RExtPlugins/Logs/RExtCore/`。
+11. 生成 `RExtPlugins/RExtCore/ogre_init.cfg`。
+12. 首次安装时创建空的 `RExtPlugins/plugins.yaml`；重装时保留现有 `enabled`列表。
+13. 提交 EXE、Core 目录、Manifest 和控制文件，标记 RExtCore `installed + active`。
 
 ### 9.5 RExtCore 禁用与启用
 
@@ -531,7 +542,7 @@ RExtCore 没有独立的运行期开关，启用状态由“游戏 EXE 是否带
 2. 重新校验原版备份与核心 `originalExeSha256`一致。
 3. 重新应用 Patch、写四个 Tag、计算节区指纹。
 4. 确认 `plugins.yaml`中的每个子插件仍满足当前 ABI 和原版游戏信息；不满足时在写 EXE 前阻断。
-5. 恢复 `plugins_extra.cfg`并标记为 `active`。
+5. 恢复 `ogre_init.cfg`并标记为 `active`。
 
 ### 9.6 RExtCore 更新
 
@@ -544,9 +555,10 @@ RExtCore 没有独立的运行期开关，启用状态由“游戏 EXE 是否带
 7. 备份旧 EXE、旧 Core 目录、旧 Manifest 和控制文件。
 8. 应用新 Patch、写 Tag、计算新节区指纹并回填新 Manifest。
 9. 替换 RExtCore 目录，并按 9.13 的配置策略处理 RExtCore 配置。
-10. 重写 `plugins_extra.cfg`。
-11. 保留 `plugins.yaml`的启用集合和用户顺序；仅在用户确认禁用不兼容插件时移除对应 ID。
-12. 提交事务并记录新旧核心版本。
+10. 重写 `ogre_init.cfg`。
+11. 保留 `Configs/RExtCore/`和 `Logs/RExtCore/`，不得用新包默认配置覆盖用户文件或清空日志。
+12. 保留 `plugins.yaml`的启用集合和用户顺序；仅在用户确认禁用不兼容插件时移除对应 ID。
+13. 提交事务并记录新旧核心版本。
 
 如果 RExtCore 当前处于 `disabled`，更新只替换核心文件并保留原版 EXE，更新后仍为 `disabled`；用户之后通过“启用 RExtCore”流程重新 Patch。
 
@@ -554,8 +566,8 @@ RExtCore 没有独立的运行期开关，启用状态由“游戏 EXE 是否带
 
 1. 要求 `plugins.yaml`的 `enabled`为空；否则阻断或要求用户选择“全部禁用”。
 2. 当前 EXE 为受管理修改版时，用原版备份恢复 `rwr_game.exe`。
-3. 删除 `RExtPlugins/RExtCore/`、`plugins_extra.cfg`和 `plugins.yaml`。
-4. 默认保留 RExtCore 和子插件的用户配置、原生配置基线与备份，可由用户额外选择删除。
+3. 删除 `RExtPlugins/RExtCore/`、`ogre_init.cfg`和 `plugins.yaml`。
+4. 默认保留 RExtCore 和子插件的用户配置、运行期日志、原生配置基线与备份，可由用户额外选择删除。
 5. 标记 RExtCore 未安装，相关子插件显示为“已安装但缺少 Core”。
 
 ### 9.8 子插件安装
@@ -567,10 +579,11 @@ RExtCore 没有独立的运行期开关，启用状态由“游戏 EXE 是否带
 3. 校验 `rextcoreAbi`和 `originalInfo.rwr_game.exe.originalExeSha256`与当前 Core 一致。
 4. 校验所有依赖已安装，版本范围满足；检查冲突、名称冲突、文件冲突和反向依赖。
 5. 在 staging 中准备 `RExtPlugins/SubPlugins/<name>/`。
-6. 首次安装时按配置模板策略复制 `payload/config/*`到 `RExtPlugins/config/<name>/`。
-7. 备份同名插件目录和将被覆盖的游戏文件。
-8. 提交 DLL、私有文件和已安装 `manifest.yaml`。
-9. 状态标记为 `installed`，默认不加入 `plugins.yaml`。
+6. 首次安装时按配置模板策略复制 `payload/config/*`到 `RExtPlugins/Configs/<name>/`。
+7. 创建 `RExtPlugins/Logs/<name>/`；已有日志目录时保持原样。
+8. 备份同名插件目录和将被覆盖的游戏文件。
+9. 提交 DLL、私有文件和已安装 `manifest.yaml`。
+10. 状态标记为 `installed`，默认不加入 `plugins.yaml`。
 
 用户选择“安装并启用”时，只有在安装事务成功后才继续执行启用流程。
 
@@ -592,7 +605,7 @@ RExtCore 没有独立的运行期开关，启用状态由“游戏 EXE 是否带
 1. 从 `plugins.yaml`的 `enabled`列表移除插件名称，不改动其他条目顺序。
 2. 有其他已启用插件依赖它时，默认阻断。
 3. 用户明确选择“级联禁用”时，按反向依赖顺序一并移除依赖方。
-4. 保留 `SubPlugins/<name>/`、配置和原生配置基线。
+4. 保留 `SubPlugins/<name>/`、配置、运行期日志和原生配置基线。
 5. 状态标记为 `disabled`。
 
 ### 9.11 子插件更新
@@ -603,7 +616,7 @@ RExtCore 没有独立的运行期开关，启用状态由“游戏 EXE 是否带
 4. 有已安装插件依赖旧版本范围时，先升级依赖方或阻断。
 5. 备份旧 `SubPlugins/<name>/`、旧 Manifest、旧原生配置模板和用户配置。
 6. 在 staging 中安装新代码并替换 `SubPlugins/<name>/`。
-7. 按配置升级策略处理 `payload/config/*`。
+7. 按配置升级策略处理 `payload/config/*`；`Logs/<name>/`不参与更新事务，更新失败时也不删除。
 8. 若插件原本已启用，保留 `plugins.yaml`中的启用状态；只有依赖关系要求时才调整位置。
 9. 任一步失败则回滚插件目录、配置和 `plugins.yaml`。
 10. 更新状态中的版本、Manifest 哈希、原生配置模板哈希和文件所有权。
@@ -616,7 +629,7 @@ RExtCore 没有独立的运行期开关，启用状态由“游戏 EXE 是否带
    - 等于安装哈希时，从备份恢复；
    - 已被 Steam 或用户修改时，不覆盖，记录冲突。
 4. 删除 `RExtPlugins/SubPlugins/<name>/`和已安装 Manifest。
-5. 默认保留 `RExtPlugins/config/<name>/`，并询问是否删除用户配置。
+5. 默认保留 `RExtPlugins/Configs/<name>/`，并询问是否删除用户配置。`RExtPlugins/Logs/<name>/`默认保留，由工具箱或用户单独清理。
 6. 删除 `.rext-manager/defaults/<name>/`中的原生模板记录。
 7. 更新 `state.yaml`和 `plugins.yaml`，移除插件所有权。
 
@@ -718,7 +731,9 @@ void RextPlugin_Stop();
 
 RExtCore 先读取 Manifest，再按 `entryDll`执行 `LoadLibraryExW`，随后解析 `RextPlugin_Start` 和 `RextPlugin_Stop`。缺少任一必需导出时 fail-fast。
 
-`dllStartPlugin` / `dllStopPlugin`可以存在，但不是新协议必需入口。
+子插件不得依赖 Ogre 插件生命周期，也不再导出 `dllStartPlugin` / `dllStopPlugin`。所有初始化和清理都必须由 `RextPlugin_Start` / `RextPlugin_Stop` 承担，因为 RExtCore 的加载器可能晚于 Ogre 插件扫描阶段创建和释放子插件。
+
+第一版不允许运行中热重载或热卸载。当前 EventManager 仍有关键回调类别没有逐注册项注销句柄；为避免游戏在插件 DLL 卸载后继续持有其回调代码地址，`RextPlugin_Stop` 执行有序停用后，插件模块保持映射到进程退出。
 
 ## 11. 工具箱内部实现边界
 
@@ -757,7 +772,7 @@ RExtCore 先读取 Manifest，再按 `entryDll`执行 `LoadLibraryExW`，随后�
 3. `.rextpkg`只包含一个引导关键 DLL，但可包含该 DLL 的私有依赖。
 4. RExtCore 安装到 `RExtPlugins/RExtCore`。
 5. 子插件安装到 `RExtPlugins/SubPlugins/<name>`。
-6. `plugins_extra.cfg`位于 RExtCore 目录内。
+6. `ogre_init.cfg`位于 RExtCore 目录内。
 7. 原版游戏信息放在 `originalInfo.rwr_game.exe`。
 8. 子插件只保存 `originalExeSha256`。
 9. EXE 补丁字段改名为 `patchInfo`，并按 `rwr_game.exe`归档。
