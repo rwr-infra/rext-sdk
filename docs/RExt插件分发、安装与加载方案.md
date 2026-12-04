@@ -1,4 +1,4 @@
-# RExt 插件分发、安装与加载方案 v0.6
+# RExt 插件分发、安装与加载方案 v0.7
 
 > 状态：评审草案  
 > 范围：Workshop、`.rextpkg`、工具箱安装、Manifest、EXE 补丁和 RExtCore 子插件加载  
@@ -12,7 +12,7 @@
 4. Ogre 只加载 RExtCore；RExtCore 再根据工具箱生成的启用列表加载子插件。
 5. 只有 RExtCore 包可以包含 EXE 补丁；子插件只声明原版游戏 SHA-256。
 6. 工具箱完全不包含游戏 RVA、pattern、反汇编或补丁点推导知识。
-7. RExtCore 运行时只校验修改后 EXE 的节区指纹、子插件 `rextcoreAbi`和子插件原版游戏信息。
+7. RExtCore 运行时只校验修改后 EXE 的节区指纹、子插件 `rextcoreCompatVersion` 和子插件原版游戏信息。
 8. RExtCore 不解析依赖、不排序、不回滚插件加载；错误采用 fail-fast，允许直接终止游戏进程。
 9. 不再设计共用安装引擎。包解析、哈希、补丁、备份和事务能力全部属于工具箱。
 
@@ -39,7 +39,7 @@ Workshop 项目（订阅、下载）
        └─ RExtCore
             ├─ 校验当前 EXE SectionFingerprint
             ├─ 按 plugins.yaml 的 enabled 顺序读取子插件
-            ├─ 校验 rextcoreAbi
+            ├─ 校验 rextcoreCompatVersion
             ├─ 校验子插件 originalInfo
             └─ 加载各插件 manifest 指定的 entryDll
 ```
@@ -198,7 +198,9 @@ enabled:
 - 允许使用注释。
 - 第一版不允许 YAML anchor、alias 或自定义 tag，避免解析差异。
 - 重复 key 必须拒绝。
-- 产品版本和版本范围必须加引号，例如 `version: "1.2.0"`。
+- 产品版本、RExtCore 兼容版本和版本范围必须加引号，例如 `version: "1.2.0"`、`rextcoreCompatVersion: "1.0.0"`。
+- `rextcoreCompatVersion`必须严格为 `X.Y.Z`，三个部分都只能是无符号 32 位范围内的非负十进制整数，不允许前导零、预发布后缀、构建元数据、`v`前缀、缺段或额外段。
+- v0.7 直接以 `rextcoreCompatVersion` 替代旧的整数 `rextcoreAbi`，不提供旧 Manifest 字段迁移；缺少新字段的 Manifest 必须拒绝。
 - SHA-256 值统一写成 64 位小写十六进制字符串；运行时转换为 32 字节比较。
 - `schemaVersion`固定为 `1`。
 
@@ -209,7 +211,7 @@ schemaVersion: 1
 kind: core                 # core | plugin
 name: RExtCore             # 显示名、唯一 ID、安装目录名
 version: "1.0.0"           # 严格 SemVer 2.0.0
-rextcoreAbi: 1             # RExtCore 二进制接口编号
+rextcoreCompatVersion: "1.0.0"  # 编译所依赖的 RExtCore 兼容基线
 entryDll: RExtCore.dll     # 唯一引导 DLL
 preview: preview.png       # 可选
 ```
@@ -223,7 +225,7 @@ schemaVersion: 1
 kind: core
 name: RExtCore
 version: "1.0.0"
-rextcoreAbi: 1
+rextcoreCompatVersion: "1.0.0"
 entryDll: RExtCore.dll
 preview: preview.png
 
@@ -262,7 +264,7 @@ schemaVersion: 1
 kind: plugin
 name: EnhancedUX
 version: "1.3.0"
-rextcoreAbi: 1
+rextcoreCompatVersion: "1.0.0"
 entryDll: EnhancedUX.dll
 preview: preview.png
 
@@ -317,7 +319,7 @@ files:
 
 ### 6.7 Manifest 版本源
 
-安装后的 `manifest.yaml`是插件版本、ABI 和原版游戏信息的唯一事实源。
+安装后的 `manifest.yaml`是产品版本、RExtCore 兼容版本和原版游戏信息的唯一事实源。
 
 以下内容只是派生信息：
 
@@ -330,34 +332,87 @@ RExtCore 启动插件时不读取 DLL `FileVersion`。
 
 ## 7. 版本与兼容性
 
-### 7.1 保留的信息
+### 7.1 两个版本字段的职责
+
+每个插件 Manifest 同时保留以下两个版本字段：
 
 | 信息 | 来源 | 用途 |
 | --- | --- | --- |
-| `version` | Manifest | 展示、更新和工具箱中的子插件依赖比较 |
-| `rextcoreAbi` | Manifest | 子插件与 RExtCore 二进制接口兼容性 |
+| `version` | Manifest | 产品发布版本；用于更新提示、界面展示、日志和子插件之间的依赖比较 |
+| `rextcoreCompatVersion` | Manifest | 编译时依赖的 RExtCore 兼容基线；用于工具箱预检和 RExtCore 运行期加载判断 |
 | `originalExeSha256` | Manifest | 判定子插件是否针对当前原版游戏构建 |
 | `patchProtocol` | RExtCore Manifest | 工具箱解释 FOA/replacement bytes |
 | `patchedSectionFingerprint` | 安装后的 RExtCore Manifest | RExtCore 校验当前修改后 EXE |
 
-### 7.2 RExtCore 与子插件
+`version` 与 `rextcoreCompatVersion` 不合并，原因是两者变化频率和业务含义不同：
 
-兼容判断只有一条：
+- `version`是产品版本，每次对用户可见的发布都可以递增，包括新增功能、界面调整、内部修复或仅重新打包。
+- `rextcoreCompatVersion`是兼容基线，只在插件对 RExtCore 的最低能力要求发生变化时递增。
+- 兼容版本发生变化必然要求产生新的产品版本；产品版本发生变化不一定改变兼容版本。
+- `schemaVersion`描述 Manifest 数据结构，`patchProtocol`描述 EXE Patch 数据格式，二者都不表示产品兼容关系。
 
-```text
-child.rextcoreAbi == currentCore.rextcoreAbi
+不直接把产品 `version` 当作 RExtCore 兼容门槛，也不另外增加 `minimumRextcoreExportLevel`。子插件开发时通常只持有当前 SDK 的一个基线版本，无法准确枚举更早版本存在哪些导出或能力；单一 `rextcoreCompatVersion` 能表达“至少需要哪一版 Core”，同时让产品版本继续承担发布节奏。
+
+### 7.2 `rextcoreCompatVersion` 的格式和业务含义
+
+`rextcoreCompatVersion`必须严格写成 `X.Y.Z`，例如：
+
+```yaml
+rextcoreCompatVersion: "1.0.0"
 ```
 
-`requiresCore`完全删除。子插件不声明 RExtCore 产品版本范围，RExtCore 也不做产品版本范围判断。
+三个分量都是 `uint32` 范围内的非负整数，不允许 `1.0`、`1.0.0.0`、`v1.0.0`、`01.0.0`、`1.0.0-beta.1` 或 `1.0.0+build.1`。RExtCore 和工具箱必须使用同一套严格校验，不得对非法字符串宽松放行。
 
-### 7.3 子插件之间
+该字段表示“子插件要求 RExtCore 至少具备的兼容能力”，不是子插件精确使用到的单个接口列表，也不是 RExtCore 产品版本范围。版本递增规则如下：
+
+| 变化类型 | 是否更新 `rextcoreCompatVersion` | 典型情况 |
+| --- | --- | --- |
+| Major | 必须递增，并将 Minor、Patch 清零 | 已有导出函数删除或改签名、类布局或共享结构体不兼容、既有函数契约发生破坏性变化 |
+| Minor | 必须递增，并将 Patch 清零 | 只新增导出函数、导出类型或能力，既有导出和契约保持兼容 |
+| Patch | 视是否需要提高最低 Core 基线决定 | 不新增导出，但插件需要依赖某个可观察行为修复；只有内部重构、性能优化、日志调整且无可观察变化时保持原值 |
+
+子插件默认把自己编译所用 SDK 的 `rextcoreCompatVersion` 写入 Manifest。即使插件实际只调用了更旧接口，保守声明较新的 SDK 基线是允许的；这种做法会增加最低 Core 要求，但不会产生错误放行。若开发者经过验证确认只依赖旧接口，也可以主动声明更低的兼容基线。
+
+新增导出只增加 Minor，不要求已有插件重新编译或重新发布。破坏已有导出、导出签名、类布局、共享结构体或函数行为契约时才增加 Major。旧的 `requiresCore`、整数 `rextcoreAbi` 和独立 `minimumRextcoreExportLevel` 都删除，不保留第二套精确相等或接口级别判断。
+
+### 7.3 RExtCore 与子插件的兼容判断
+
+兼容判断只有一条，按版本分量比较：
+
+```text
+plugin.rextcoreCompatVersion.major == core.rextcoreCompatVersion.major
+AND
+core.rextcoreCompatVersion >= plugin.rextcoreCompatVersion
+```
+
+在同一 Major 内，`>=`先比较 Minor，再比较 Patch。例如：
+
+| 插件要求 | 当前 RExtCore | 结果 | 原因 |
+| --- | --- | --- | --- |
+| `2.5.0` | `2.5.1` | 兼容 | Major 相同，Core 的 Minor/Patch 不低于插件 |
+| `2.5.0` | `2.4.9` | 不兼容 | Major 相同，但 Core 低于插件基线 |
+| `2.5.3` | `2.5.1` | 不兼容 | Core 的 Patch 低于插件要求 |
+| `1.4.0` | `2.0.0` | 不兼容 | Major 不同，2.x 不保证兼容 1.x 插件 |
+| `1.0.0` | `1.1.0` | 兼容 | RExtCore 仅向后兼容地新增 Minor 能力 |
+
+工具箱的安装、启用和更新预检必须使用与 RExtCore 运行期完全相同的公式，不得改成精确相等，也不得以产品 `version` 更高为由绕过兼容基线。
+
+若 RExtCore 产品版本从 `2.5.0` 更新到 `2.5.1`，但只是内部修复且兼容基线仍可保持 `2.5.0`，则 `rextcoreCompatVersion` 不需要变化；若该修复成为插件可依赖的新行为基线，可以提升到 `2.5.1`，`2.5.0` 插件仍继续兼容，只要求新行为的插件声明 `2.5.1`。
+
+初始协议下 RExtCore 和现有子插件的 `rextcoreCompatVersion` 都从 `1.0.0` 开始。加载失败日志必须同时输出子插件要求值和当前 RExtCore 值，例如：
+
+```text
+RExtCore compatibility mismatch: EnhancedUX, required=2.5.0, current=2.4.9
+```
+
+### 7.4 子插件之间
 
 - 子插件之间只比较产品 `version`。
 - 依赖和冲突只在工具箱安装阶段处理。
 - RExtCore 不读取 `dependencies`，不检查依赖，也不拒绝循环依赖。
 - 若工具箱生成了错误顺序或遗漏依赖，允许 RExtCore 在加载或运行中失败。
 
-### 7.4 子插件与游戏
+### 7.5 子插件与游戏
 
 子插件只保存：
 
@@ -442,7 +497,7 @@ uint32_le(nameLength) + nameBytes
 - `GameVersion`：用于展示和诊断的游戏版本标签。
 - `PatchedTimestamp`：本次补丁写入时间。
 
-不再写入 Core 名称、Core 版本、ABI、Patch Protocol 或 Patch 数据哈希。
+不再写入 Core 名称、Core 产品版本、RExtCore 兼容版本、Patch Protocol 或 Patch 数据哈希。
 
 `OriginalSha256`来自 `originalInfo.rwr_game.exe.originalExeSha256`，`SectionFingerprint`来自安装后回填的 `patchInfo.replacements.rwr_game.exe.patchedSectionFingerprint`，`GameVersion`来自 `originalInfo.rwr_game.exe.gameVersionLabel`，`PatchedTimestamp`由工具箱在安装时生成。
 
@@ -541,16 +596,16 @@ RExtCore 没有独立的运行期开关，启用状态由“游戏 EXE 是否带
 1. 重新校验 `RExtPlugins/RExtCore/`中的 Manifest 和 Core DLL。
 2. 重新校验原版备份与核心 `originalExeSha256`一致。
 3. 重新应用 Patch、写四个 Tag、计算节区指纹。
-4. 确认 `plugins.yaml`中的每个子插件仍满足当前 ABI 和原版游戏信息；不满足时在写 EXE 前阻断。
+4. 确认 `plugins.yaml`中的每个子插件仍满足当前 `rextcoreCompatVersion` 兼容判断和原版游戏信息；不满足时在写 EXE 前阻断。
 5. 恢复 `ogre_init.cfg`并标记为 `active`。
 
 ### 9.6 RExtCore 更新
 
-1. 解析新核心包，读取新 `version`、`rextcoreAbi`、原版游戏信息和 Patch 数据。
+1. 解析新核心包，读取新 `version`、`rextcoreCompatVersion`、原版游戏信息和 Patch 数据。
 2. 校验当前 EXE 属于原版或受管理修改版。
 3. 从原版备份准备 Patch 输入，并验证其 SHA-256 等于新核心的 `originalExeSha256`。
 4. 用工具箱中的已安装子插件 Manifest 重新计算依赖、冲突和 `plugins.yaml`目标顺序。
-5. 对 `plugins.yaml`中所有已启用子插件，预检新核心的 `rextcoreAbi`和原版 SHA-256。
+5. 对 `plugins.yaml`中所有已启用子插件，按新核心的 `rextcoreCompatVersion` 预检兼容性和原版 SHA-256。
 6. 任一已启用插件不兼容时阻断更新，或由用户明确选择禁用这些插件后重试。
 7. 备份旧 EXE、旧 Core 目录、旧 Manifest 和控制文件。
 8. 应用新 Patch、写 Tag、计算新节区指纹并回填新 Manifest。
@@ -576,7 +631,7 @@ RExtCore 没有独立的运行期开关，启用状态由“游戏 EXE 是否带
 
 1. 要求 RExtCore 已安装，并读取当前 Core Manifest。
 2. 校验子包 `kind=plugin`、`entryDll`位于 `payload/plugin/`，且包内不存在 `patchInfo`。
-3. 校验 `rextcoreAbi`和 `originalInfo.rwr_game.exe.originalExeSha256`与当前 Core 一致。
+3. 校验 `rextcoreCompatVersion` 满足兼容判断，且 `originalInfo.rwr_game.exe.originalExeSha256`与当前 Core 一致。
 4. 校验所有依赖已安装，版本范围满足；检查冲突、名称冲突、文件冲突和反向依赖。
 5. 在 staging 中准备 `RExtPlugins/SubPlugins/<name>/`。
 6. 首次安装时按配置模板策略复制 `payload/config/*`到 `RExtPlugins/Configs/<name>/`。
@@ -590,7 +645,7 @@ RExtCore 没有独立的运行期开关，启用状态由“游戏 EXE 是否带
 ### 9.9 子插件启用
 
 1. 要求插件状态为 `installed`或 `disabled`，且代码目录与 Manifest 完整。
-2. 要求 RExtCore 已安装且处于 `active`，并再次校验 `rextcoreAbi`和原版游戏 SHA-256。
+2. 要求 RExtCore 已安装且处于 `active`，并再次校验 `rextcoreCompatVersion` 兼容性和原版游戏 SHA-256。
 3. 校验依赖插件已安装且已启用；有未满足依赖时阻断。
 4. 检查已知冲突和反向依赖，任何未解决冲突都阻断。
 5. 计算目标顺序：
@@ -611,7 +666,7 @@ RExtCore 没有独立的运行期开关，启用状态由“游戏 EXE 是否带
 ### 9.11 子插件更新
 
 1. 要求新包 `name`与已安装插件完全一致；升级版本默认必须大于旧版本，降级必须由用户显式确认。
-2. 校验新包的 `rextcoreAbi`和原版游戏 SHA-256 与当前 Core 一致。
+2. 校验新包的 `rextcoreCompatVersion` 能在当前 Core 上兼容，且原版游戏 SHA-256 与当前 Core 一致。
 3. 重新计算依赖、反向依赖、冲突和加载顺序。
 4. 有已安装插件依赖旧版本范围时，先升级依赖方或阻断。
 5. 备份旧 `SubPlugins/<name>/`、旧 Manifest、旧原生配置模板和用户配置。
@@ -664,7 +719,7 @@ RExtCore 没有独立的运行期开关，启用状态由“游戏 EXE 是否带
 工具箱可以提供 `.rextpkg`打包工具，但第一版只支持子插件，不负责打包 RExtCore：
 
 1. 输入一个子插件工程目录，其中包含 `manifest.yaml`、可选预览图和 `payload/`。
-2. 校验 `kind=plugin`、`entryDll`、`rextcoreAbi`、依赖、文件路径和 SHA-256。
+2. 校验 `kind=plugin`、`entryDll`、严格 `X.Y.Z` 的 `rextcoreCompatVersion`、依赖、文件路径和 SHA-256。
 3. 要求 `payload/plugin/`至少包含一个 DLL，且只有一个 `entryDll`。
 4. 拒绝 `patchInfo`、FOA 和 replacement bytes。
 5. 校验 `payload/config`和 `payload/game_files`的目标路径，不允许覆盖安装器控制文件。
@@ -690,7 +745,7 @@ RExtCore 只执行以下校验：
 1. 计算当前 `rwr_game.exe`的 `patchedSectionFingerprint`，与自身安装目录 Manifest 记录值比较。
 2. 读取 `RExtPlugins/plugins.yaml`的 `enabled`列表。
 3. 对每个子插件读取 `RExtPlugins/SubPlugins/<name>/manifest.yaml`。
-4. 要求子插件 `rextcoreAbi`与当前 RExtCore 精确相等。
+4. 要求子插件 `rextcoreCompatVersion` 与当前 RExtCore 兼容：Major 相等且当前 RExtCore 版本不低于子插件要求。
 5. 要求子插件 `originalInfo.rwr_game.exe.originalExeSha256`与 RExtCore Manifest 同字段相等。
 6. 加载 Manifest 指定的 `entryDll`。
 
@@ -727,13 +782,13 @@ extern "C" __declspec(dllexport)
 void RextPlugin_Stop();
 ```
 
-不再提供 `RextPlugin_GetDescriptorV1`。子插件的名称、版本、ABI、原版游戏信息和入口 DLL 已经全部存在于 `manifest.yaml`，Descriptor 没有额外可靠信息。
+不再提供 `RextPlugin_GetDescriptorV1`。子插件的名称、产品版本、RExtCore 兼容版本、原版游戏信息和入口 DLL 已经全部存在于 `manifest.yaml`，Descriptor 没有额外可靠信息。
 
 RExtCore 先读取 Manifest，再按 `entryDll`执行 `LoadLibraryExW`，随后解析 `RextPlugin_Start` 和 `RextPlugin_Stop`。缺少任一必需导出时 fail-fast。
 
 子插件不得依赖 Ogre 插件生命周期，也不再导出 `dllStartPlugin` / `dllStopPlugin`。所有初始化和清理都必须由 `RextPlugin_Start` / `RextPlugin_Stop` 承担，因为 RExtCore 的加载器可能晚于 Ogre 插件扫描阶段创建和释放子插件。
 
-第一版不允许运行中热重载或热卸载。当前 EventManager 仍有关键回调类别没有逐注册项注销句柄；为避免游戏在插件 DLL 卸载后继续持有其回调代码地址，`RextPlugin_Stop` 执行有序停用后，插件模块保持映射到进程退出。
+第一版不允许运行中热重载或热卸载。所有子插件只在 RExtCore 的 `dllStopPlugin` 中按逆序执行 `RextPlugin_Stop`；`EndLoop` 和 GameDeinit 事件不代表业务已经结束，不能作为统一卸载边界。为避免仍有可能存在的跨模块指针在 DLL 卸载后失效，第一版在有序停用后保持插件模块映射到进程退出。
 
 ## 11. 工具箱内部实现边界
 
@@ -757,7 +812,7 @@ RExtCore 先读取 Manifest，再按 `entryDll`执行 `LoadLibraryExW`，随后�
 | 风险 | 取舍 |
 | --- | --- |
 | 子插件依赖顺序由工具箱决定 | RExtCore 不兜底；错误顺序直接失败 |
-| 运行时只校验 ABI 和游戏原版 | 不保证插件 ABI 之外的产品接口兼容 |
+| 运行时只校验 RExtCore 兼容版本和游戏原版 | 不保证兼容基线之外的错误使用、其他产品功能或未声明依赖 |
 | 不校验插件文件哈希 | 文件损坏或替换可能在加载时失败 |
 | fail-fast 可能导致游戏崩溃 | 接受，以换取更小、更确定的 RExtCore |
 | Tag 可被伪造 | 第一版不做安全签名或防篡改承诺 |
@@ -780,7 +835,7 @@ RExtCore 先读取 Manifest，再按 `entryDll`执行 `LoadLibraryExW`，随后�
 11. EXE Tag 只保留 `OriginalSha256`、`SectionFingerprint`、`GameVersion`、`PatchedTimestamp`。
 12. `plugins.lock.json`改为 `plugins.yaml`，只包含有序 `enabled`列表。
 13. 加载顺序由工具箱决定，RExtCore 不排序。
-14. `requiresCore`删除，Core 兼容只判断 `rextcoreAbi`。
+14. `requiresCore`删除，Core 兼容只依据严格 `X.Y.Z` 的 `rextcoreCompatVersion`，采用同 Major 且 Core 不低于插件基线的判断。
 15. 依赖和冲突只在工具箱安装期处理。
 16. 不再设计共用安装引擎，安装能力完全属于工具箱。
 17. 子插件不提供 `RextPlugin_GetDescriptorV1`，只要求 `RextPlugin_Start`和 `RextPlugin_Stop`。
@@ -815,14 +870,14 @@ RExtCore 先读取 Manifest，再按 `entryDll`执行 `LoadLibraryExW`，随后�
 - 读取自身安装 Manifest；
 - 计算当前 EXE 节区指纹；
 - 读取 `plugins.yaml`；
-- 做 ABI 和 originalInfo 校验；
+- 做 `rextcoreCompatVersion` 和 originalInfo 校验；
 - 加载 `entryDll`；
 - fail-fast 诊断输出。
 
 ### 阶段 D：子插件 SDK
 
 - 固定 `RextPlugin_Start` / `RextPlugin_Stop`导出，不提供 Descriptor；
-- 提供当前 `rextcoreAbi`；
+- 提供当前 `rextcoreCompatVersion`；
 - 约定配置缺失字段必须由插件自行兜底；
 - 提供 Manifest 生成和校验工具；
 - 约定 loader 配置只由工具箱生成。
