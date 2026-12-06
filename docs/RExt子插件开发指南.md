@@ -1,1093 +1,869 @@
 # RExtCore 子插件开发与接口指南
 
-> 状态：随当前 RExtCore 源码和分发方案 v0.5 同步  
-> 适用对象：准备开发、联调或发布 RExtCore 子插件的开发者  
-> 本文只描述开发接口和接入约束，不代替 [插件分发、安装与加载方案](plugin_installation_and_loading_design.md)。
+> 适用版本：RExtCore `1.2.2`，插件协议 `schemaVersion: 1`，兼容版本口径 v0.7  
+> 适用对象：开发、联调、发布 RExtCore 子插件的开发者  
+> 配套文档：RExt插件分发、安装与加载方案.md
 
-## 1. 接入架构与实现状态
+本文只描述当前 SDK 中真实导出、可由子插件使用的接口。`manifest.yaml` 是运行期版本、依赖和文件信息的唯一事实源；`version.rc` 只是 Windows 二进制元数据，不参与兼容判断。
 
-### 1.1 总体链路
+## 1. 接入架构与职责
 
 ```text
 Workshop / 本地 .rextpkg
-          │
-          ▼
-       工具箱
-  ├─ 校验 Manifest、文件与依赖
-  ├─ 安装插件、配置和 game_files
-  ├─ 修改 EXE / 写入 VERSIONINFO Tag
-  └─ 生成 RExtPlugins/plugins.yaml
-          │
-          ▼
-修改后的 rwr_game.exe
-          │  plugins_extra.cfg
-          ▼
-      RExtCore.dll
-  ├─ 已实现：Overlay / Config / Input / Event / Hook / RenderWindowHook
-  ├─ 已实现：当前通过 Ogre 入口启动 RExtCore
-  └─ 目标待实现：读取 plugins.yaml，校验并加载子插件
-          │  SubPlugins/<name>/<entryDll>
-          ▼
-      子插件 DLL
-  └─ 通过 RExtCore 公共接口注册 Hook、Overlay、配置和输入观察
+          |
+          v
+RExt 工具箱
+  - 校验 Manifest、文件哈希和依赖
+  - 安装 DLL、Configs、game_files
+  - 处理 EXE Patch、备份与 plugins.yaml 顺序
+          |
+          v
+rwr_game.exe
+  - Ogre 仅加载 RExtCore.dll
+          |
+          v
+RExtCore.dll
+  - 校验修改后 EXE 节区指纹
+  - 读取 plugins.yaml 和子插件 Manifest
+  - 校验 originalExeSha256、rextcoreCompatVersion、entryDll
+  - LoadLibraryExW + RextPlugin_Start
+          |
+          v
+RExtPlugins/SubPlugins/<PluginId>/<entryDll>
+  - Hook / Overlay / Config / Event / Input / I18n
 ```
-
-图中最后一段“读取 `plugins.yaml` 并加载子插件”是目标协议，当前源码尚未实现。现阶段实际加载链仍是 Ogre 读取 `plugins_extra.cfg`，现有子插件通过 `dllStartPlugin` / `dllStopPlugin` 接入。
-
-各层职责：
 
 | 层 | 负责 | 不负责 |
 | --- | --- | --- |
-| 工具箱 | 包校验、安装/更新/卸载、依赖与顺序、文件备份、EXE Patch | 游戏运行期 Hook 和插件初始化 |
-| RExtCore | 游戏兼容门槛、统一运行时服务、Hook 链、Overlay/Config/Input/Event | 子插件业务逻辑、子插件之间依赖排序 |
-| 子插件 | 入口生命周期、Hook 目标、UI/配置内容、业务逻辑 | 修改 EXE、决定自身加载顺序、重复实现核心输入系统 |
-| 共享边界 | `manifest.yaml`、`plugins.yaml`、`rextcoreAbi`、RExtCore SDK | 从 DLL `VERSIONINFO` 推导运行期版本 |
+| RExt 工具箱 | 安装、更新、卸载、EXE 补丁、备份、依赖图、加载顺序 | 游戏运行期 Hook、UI、插件业务 |
+| RExtCore | 游戏兼容门槛、DLL 加载/停止、公共运行时服务 | 子插件间依赖排序和业务状态 |
+| 子插件 | 自身 Hook、UI、配置、线程、业务逻辑、资源回收 | 修改 EXE、自行改变加载顺序 |
+| SDK | 公共头、导入库、匹配的 DLL、Manifest、开发文档 | 游戏 ABI、私有实现、内部队列 |
 
-阅读顺序建议：
+### 1.1 SDK 内容与第三方依赖边界
 
-- 新插件从第 2～4 节开始，确定工程、包和生命周期；
-- 需要改游戏行为时阅读第 5～6 节；
-- 开发 UI 时阅读第 7 节，再按需阅读 Config/Input/Event；
-- 发布前依次检查第 14～17 节。
+RExtCore SDK 只提供子插件开发和运行所需的稳定接口：
 
-### 1.2 当前实现状态
+- 公共头文件、匹配版本的 `RExtCore.lib` 与 `RExtCore.dll`；
+- Core Manifest、版本文档和子插件开发文档；
+- Dear ImGui 公共头文件及对应的 STB helper。
 
-当前仓库已经具备可复用的 Overlay、Config、Input、Event 和渲染窗口状态接口，但“读取 `plugins.yaml`、校验子插件 Manifest、加载 `entryDll`”的新运行期加载器尚未在 RExtCore 源码中落地。
+当前唯一支持的第三方头文件依赖是 Dear ImGui。游戏 ABI、私有实现、内部队列和宿主专用头文件不属于公共 SDK。若未来需要新增第三方依赖，应先通过 PIMPL、公开 POD 或接口隔离判断能否移出公共头，而不是让所有子插件被动承担新的依赖和 ABI 风险。
 
-| 能力 | 当前状态 | 对插件开发者的影响 |
-| --- | --- | --- |
-| RExtCore 由 Ogre 加载 | 已实现 | 当前入口仍是 `dllStartPlugin` / `dllStopPlugin` |
-| Overlay / Config / Input / Event API | 已实现并有现有插件使用 | 可以直接开发和联调 |
-| ChainHookManager 与 HookSlot | 已实现并有 UTF8Ext、IMExt 等插件使用 | 可用于 Inline/IAT Hook 开发和联调 |
-| RemoteClass 初始化辅助 | 已实现为可选头文件层 | 可简化 RVA、符号、vtable 和 Hook 组初始化 |
-| `manifest.yaml` 和 `.rextpkg` 规范 | 已冻结设计，工具箱待实现 | 可以按规范准备发布文件 |
-| `RextPlugin_Start` / `RextPlugin_Stop` | 已定义为目标协议，加载器尚未实现 | 现在只导出新入口不会被当前 RExtCore 自动加载 |
-| `plugins.yaml` 驱动的子插件加载 | 尚未实现 | 现在不要宣称目标协议已可独立运行 |
+## 2. SDK 包布局与工程配置
 
-现有 IMExt、EnhancedUX 仍通过 Ogre 的 `dllStartPlugin` / `dllStopPlugin` 接入。新插件可以同时导出新旧入口并复用一个幂等初始化函数，便于迁移；在目标加载器正式落地前，必须继续使用当前可工作的加载路径。
+SDK 目录必须作为同一套发布产物整体使用，其中的 DLL、LIB、头文件、Manifest 和文档来自同一次构建：
 
-## 2. 开发环境与二进制约束
+```text
+rext-sdk-1.2.2/
+  include/
+    RExtCore/...
+    Common/...
+    imgui.h
+    imconfig.h
+    imstb_rectpack.h
+    imstb_textedit.h
+    imstb_truetype.h
+  lib/
+    RExtCore.lib
+  bin/
+    RExtCore.dll
+  docs/
+    subplugin_development_guide.md
+    plugin_installation_and_loading_design.md
+  manifest.yaml
+  VERSION.txt
+  SHA256SUMS.txt
+  SDK_DEPENDENCIES.md
+  SDK_DEPENDENCIES.zh-CN.md
+  README.md
+  README.zh-CN.md
+```
 
-第一版发布目标固定为：
+### 2.1 Visual Studio 配置
+
+首版发布目标固定为：
 
 - Windows x86 / Win32；
-- MSVC v143，C++17；
-- Release、静态 CRT `/MT`；
-- 工程默认调用约定保持 `__cdecl`，不得使用 `/Gz`、`/Gr` 等改变默认约定的编译选项；
-- RExtCore 与插件使用相同的 `rextcoreAbi`；
-- 相同的 `imgui.h`、`imconfig.h`、STL 和编译器 ABI。
+- MSVC v143，C++17，Release；
+- 静态 CRT `/MT`；
+- 源码字符集和执行字符集均使用 UTF-8（在 **C/C++ → Command Line → Additional Options** 中加入 `/utf-8`）；
+- 默认调用约定 `__cdecl`；
+- 与 RExtCore 使用同一份且未经修改的 `imgui.h`、`imconfig.h` 和 STB helper；
+- 使用 `remote_function_type.h` 或 `remote_class_init.h` 时，开启 **最大优化（优选速度）(/O2)** 和 **全程序优化 (/GL)**，并保持链接时代码生成（`/LTCG`）启用。
 
-`rextcoreAbi` 只是显式协议版本，不能消除编译器、结构体布局或 CRT 差异。不要混用 x64/x86、Debug/Release、动态 CRT 或不同 MSVC 工具集发布插件。
+工程设置：
 
-工程至少需要：
+1. `Additional Include Directories` 加入 `rext-sdk-<version>/include`；
+2. `Additional Library Directories` 加入 `rext-sdk-<version>/lib`；
+3. 链接 `RExtCore.lib`；
+4. 运行期使用游戏目录中的 RExtCore.dll；
+5. 不编译 `imgui.cpp`、`imgui_draw.cpp`、`imgui_tables.cpp`、`imgui_widgets.cpp` 或任何 ImGui backend。
 
-1. 包含 RExtCore 公共头文件和 `Common` 头文件目录；
-2. 包含与 RExtCore 完全一致的 `third_party/imgui` 和 `third_party/imgui/backends` 头文件；
-3. 链接发布版 `RExtCore.lib`；
-4. 不编译 `imgui.cpp`、`imgui_draw.cpp`、`imgui_tables.cpp`、`imgui_widgets.cpp` 或任何 ImGui backend `.cpp`。
+> **ImGui 头文件必须保持只读。**
+>
+> 不能修改 `imconfig.h`，也不能修改 `imgui.h`、ImGui 的 STB helper 或其他任何 ImGui 头文件；不能在子插件中通过预处理器重新定义 ImGui 配置宏，也不能把修改后的头文件复制进工程覆盖 SDK 版本。ImGui 本体由 RExtCore 统一编译，子插件只使用同一套头文件声明。头文件或配置不一致可能造成类型布局差异、未定义行为、字体或渲染状态异常，而且此类问题通常很难定位。
 
-ImGui 采用方案 B：实现只在 RExtCore.dll 中编译一份并导出，插件只消费导出的符号。插件自行编译另一份 ImGui 会造成上下文、字体 atlas、后端状态和全局变量分叉。
+SDK 只附带公共 API 实际需要的 ImGui 头文件。`imgui_internal.h` 不属于受支持接口，子插件不能依赖该头文件或 ImGui 内部结构。所有 C++ 文件必须使用 `/utf-8` 编译；SDK 中的中文注释和 `u8` 字面量在未指定该选项时可能按系统代码页解析并导致编译失败。
+
+#### 2.1.1 Hook 类型抽象的优化要求
+
+`remote_function_type.h` 和 `remote_class_init.h` 使用模板完成任意函数指针转换、调用约定识别、函数签名推导、HookSlot/IatHookSlot 适配和 trampoline 包装。这些抽象能让 Hook 代码保持类型安全，但如果在 Debug、无优化或未启用链接时代码生成的构建中使用，编译器可能无法内联或折叠中间层，最终在真实函数调用前保留多层无意义的跳转和包装调用。
+
+因此，只要工程直接或间接使用这两个头文件，就强烈建议：
+
+- **C/C++ → Optimization → Maximum Optimization (Favor Speed) `/O2`**；
+- **C/C++ → Optimization → Whole Program Optimization `/GL`**；
+- 保持链接器 **Link Time Code Generation `/LTCG`** 启用；
+- 发布构建不要关闭函数级链接或改用明显更低的优化级别。
+
+该建议适用于任意函数指针强转、函数签名推导和通过模板包装后执行的调用。它不只影响 Hook 安装阶段，也会影响 Hook 回调调用 `CallTrampoline()`、`CallOriginal()` 或其他类型化函数指针的热路径。
 
 ```cpp
 #pragma comment(lib, "RExtCore.lib")
+
+#include <RExtCore/rext_core.h>
+#include <RExtCore/HookTool/remote_class_init.h>
+#include <RExtCore/Overlay/overlay_manager.h>
+#include <RExtCore/Config/config_manager.h>
 ```
 
-源码统一按 UTF-8 保存，路径和界面字符串使用 UTF-8。Windows 文件 API 需要宽字符路径时，再通过 `std::filesystem::path` 做边界转换。
+ImGui 实现只由 RExtCore.dll 提供。子插件自行编译 ImGui 会产生不同的 context、字体 atlas、backend 状态和 CRT 分配边界。
 
-## 3. 发布包与 Manifest
+### 2.2 禁止混用
 
-### 3.1 `.rextpkg` 目录
+一个可用组合必须来自同一次发布：
 
-```text
-manifest.yaml
-preview.png                    # 可选，由 manifest.preview 指定
-payload/
-  plugin/
-    EnhancedUX.dll             # entryDll 及私有依赖
-  game_files/                  # 需要复制到游戏根目录的文件
-  config/
-    enhanced_ux.yaml           # 首次安装使用的默认配置
-```
+- `RExtCore.dll`；
+- `RExtCore.lib`；
+- `include/` 公共头；
+- `manifest.yaml`；
+- 与当前构建一致的 ImGui 头。
 
-规则：
+不要混用 Debug/Release、x86/x64、动态 CRT、不同 MSVC 工具集，或从两个 RExtCore 版本拼接 DLL/LIB/SDK。SDK 中的 Manifest 用于开发期核对版本；实际运行校验以已安装 Core Manifest 为准。
 
-- 一个 `.rextpkg` 只描述一个逻辑插件和一个 `entryDll`；
-- `payload/plugin/` 直接放 DLL，不创建插件名子目录；
-- 其他私有 DLL 同时放在 `payload/plugin/`，它们不是独立插件；
-- `payload/game_files/` 不得覆盖 `rwr_game.exe`、加载器控制文件或其他插件目录；
-- 所有 payload 文件必须列入 Manifest `files`，不得夹带未声明文件；
-- 包内路径只能使用 UTF-8 相对路径。
+## 3. 版本与运行期兼容
 
-### 3.2 最小 `manifest.yaml`
+### 3.1 两个版本字段
+
+| 字段 | 含义 | 是否参与运行期判断 |
+| --- | --- | --- |
+| `version` | 产品或插件 SemVer | 子插件之间由工具箱比较 |
+| `rextcoreCompatVersion` | 插件要求的最低 RExtCore 兼容基线 | 是 |
+
+`rextcoreCompatVersion` 必须是严格的 `X.Y.Z` 非负整数，不允许 beta、build metadata、前导零或通配范围。RExtCore 的兼容版本与产品版本可以不同。
+
+判断规则：
+
+1. Major 必须相同；
+2. 子插件要求的版本不得高于当前 Core 的兼容版本；
+3. Minor/Patch 按数值比较，不按字符串排序。
+
+新增导出通常提升 Minor；删除导出、修改签名、破坏共享结构布局或既有函数契约时提升 Major。纯内部修复且没有可观察契约变化时不必提升兼容版本。子插件记录“当前 SDK 的兼容基线”即可，不存在 `minimumRextcoreExportLevel` 或逐函数接口级别。
+
+### 3.2 游戏兼容信息
+
+子插件 Manifest 只记录原版游戏：
 
 ```yaml
-schemaVersion: 1
-kind: plugin
-name: EnhancedUX
-version: "1.3.0"
-rextcoreAbi: 1
-entryDll: EnhancedUX.dll
-preview: preview.png
-
 originalInfo:
   rwr_game.exe:
     originalExeSha256: "<64 位小写十六进制>"
-
-# 仅供工具箱安装期使用，RExtCore 不解析。
-dependencies:
-  ChatBubble: ">=1.2.0 <2.0.0"
-
-files:
-  plugin:
-    - path: payload/plugin/EnhancedUX.dll
-      target: RExtPlugins/SubPlugins/EnhancedUX/EnhancedUX.dll
-      sha256: "<64 位小写十六进制>"
-  gameFiles: []
-  config:
-    - path: payload/config/enhanced_ux.yaml
-      target: RExtPlugins/config/EnhancedUX/enhanced_ux.yaml
-      sha256: "<64 位小写十六进制>"
 ```
 
-关键约束：
-
-- `name` 同时是显示名、逻辑 ID 和安装目录名，发布后不可改名；
-- `version` 必须是带引号的 SemVer 2.0.0；
-- `rextcoreAbi` 必须与目标 RExtCore 精确相等；
-- 子插件只记录原版游戏 `originalExeSha256`，不记录 EXE Patch、FOA、修改后指纹或 `.rsrc` 处理算法；
-- 子插件 Manifest 不得包含 `patchInfo`；
-- `dependencies`、`conflicts` 和加载顺序由工具箱处理，RExtCore 运行期不兜底；
-- 安装后的 `manifest.yaml` 是版本、ABI 和游戏原版信息的唯一事实源，DLL `VERSIONINFO` 不是。
-
-安装后路径固定为：
-
-```text
-RExtPlugins/
-  SubPlugins/EnhancedUX/EnhancedUX.dll
-  SubPlugins/EnhancedUX/manifest.yaml
-  config/EnhancedUX/enhanced_ux.yaml
-  plugins.yaml
-```
-
-`plugins.yaml` 只保存工具箱决定的有序 `enabled` 列表。插件不得自行修改它，也不得依赖自己的加载顺序。
+子插件不得包含 `patchInfo`，也不应计算修改后 EXE 的节区指纹。RExtCore 已先完成游戏构建兼容门槛，并在加载子插件时校验其原版 SHA-256。子插件间依赖只按产品 `version` 判断，由工具箱负责。
 
 ## 4. 插件入口与生命周期
 
-目标协议的必需导出：
+### 4.1 必需导出
 
 ```cpp
-extern "C" __declspec(dllexport) void RextPlugin_Start();
-extern "C" __declspec(dllexport) void RextPlugin_Stop();
+extern "C" __declspec(dllexport) void RextPlugin_Start(void);
+extern "C" __declspec(dllexport) void RextPlugin_Stop(void);
 ```
 
-建议把新旧入口都指向同一个幂等生命周期实现：
+规则：
+
+- 不导出 `dllStartPlugin` / `dllStopPlugin`；
+- 不导出 `RextPlugin_GetDescriptorV1`；RExtCore 直接读取已安装的 `manifest.yaml`；
+- 不直接写 `ogre_init.cfg` 或 `plugins.yaml`；
+- `RextPlugin_Start` 完成配置注册、日志初始化、Hook 分组安装、Overlay 注册等；
+- `RextPlugin_Stop` 必须按初始化逆序释放所有回调、窗口消息处理器、Config 注册、Overlay 页面、Hook 分组和业务对象；
+- 不要以 `EndLoop`、`StartGameDeinit` 或 `EndGameDeinit` 代替 `RextPlugin_Stop`。这些事件仍可能早于最终插件停止。
+
+当前 `SubPluginLoader` 在停止时逆序调用 `RextPlugin_Stop`，但模块映射会保留到进程结束；这不能作为省略业务清理的理由。插件仍必须保证停止后不再被任何已注册回调引用。
+
+### 4.2 配置与日志目录
+
+```cpp
+std::filesystem::path configDir;
+std::filesystem::path logDir;
+const char* pluginId = u8"Example";
+
+RExtCore::PluginSystem::GetSubPluginConfigDirectory(pluginId, configDir);
+RExtCore::PluginSystem::GetSubPluginLogDirectory(pluginId, logDir);
+```
+
+两个函数都根据 RExtCore 已解析的安装目录和 `pluginId` 返回位置，目录不存在时会自动创建。`pluginId` 必须与 Manifest 的 `name` 和 SubPlugins 文件夹名完全一致。
+
+安装后目录：
+
+```text
+RExtPlugins/
+  RExtCore/
+    RExtCore.dll
+    manifest.yaml
+    ogre_init.cfg
+  SubPlugins/
+    Example/
+      Example.dll
+      manifest.yaml
+  Configs/
+    Example/
+      example.yaml
+  Logs/
+    Example/
+      Example-<timestamp>.log
+  plugins.yaml
+```
+
+### 4.3 最小入口示例
 
 ```cpp
 namespace {
-bool g_started = false;
+    constexpr const char* kPluginId = u8"Example";
+    uint32_t g_configPageHandle = 0;
+    uint32_t g_loopHandle = 0;
+    Config::ConfigFileHandle g_config = 0;
+    bool g_started = false;
 
-bool StartPluginImpl() {
-    if (g_started) {
-        return true;
+    void DrawConfig(ImGuiContext* context) {
+        if (ImGui::GetCurrentContext() != context) {
+            ImGui::SetCurrentContext(context);
+        }
+        ImGui::TextUnformatted(u8"Example settings");
     }
 
-    // 注册配置、Overlay、事件和输入回调。
-    g_started = true;
-    return true;
+    void OnLoop() {
+        // Game-thread update; do not do blocking work here.
+    }
 }
 
-void StopPluginImpl() noexcept {
-    if (!g_started) {
+extern "C" __declspec(dllexport) void RextPlugin_Start(void) {
+    std::filesystem::path configDir;
+    if (!RExtCore::PluginSystem::GetSubPluginConfigDirectory(kPluginId, configDir)) {
         return;
     }
 
-    // 按注册的逆序注销所有带 handle 的资源。
+    g_config = Config::GetConfigManagerInstance()->RegisterConfigFile(
+        configDir / std::filesystem::u8path(u8"example.yaml"));
+    if (g_config == 0) {
+        return;
+    }
+
+    Overlay::ConfigPage page;
+    page.title = u8"Example";
+    page.drawFn = DrawConfig;
+    page.configFile = g_config;
+    if (!Overlay::GetOverlayManagerInstance()->RegisterConfigPage(page, g_configPageHandle)) {
+        return;
+    }
+
+    Event::GetEventManagerInstance()->RegisterLoopCallback(OnLoop, g_loopHandle);
+    g_started = true;
+}
+
+extern "C" __declspec(dllexport) void RextPlugin_Stop(void) {
+    if (!g_started) {
+        return;
+    }
+    if (g_loopHandle != 0) {
+        Event::GetEventManagerInstance()->UnregisterLoopCallback(g_loopHandle);
+        g_loopHandle = 0;
+    }
+    if (g_configPageHandle != 0) {
+        Overlay::GetOverlayManagerInstance()->UnregisterConfigPage(g_configPageHandle);
+        g_configPageHandle = 0;
+    }
+    if (g_config != 0) {
+        Config::GetConfigManagerInstance()->UnregisterConfigFile(g_config);
+        g_config = 0;
+    }
     g_started = false;
 }
-}
-
-extern "C" __declspec(dllexport) void RextPlugin_Start() {
-    (void)StartPluginImpl();
-}
-
-extern "C" __declspec(dllexport) void RextPlugin_Stop() {
-    StopPluginImpl();
-}
-
-// 仅用于当前 Ogre/plugins_extra.cfg 过渡期。
-extern "C" __declspec(dllexport) void dllStartPlugin() {
-    (void)StartPluginImpl();
-}
-
-extern "C" __declspec(dllexport) void dllStopPlugin() {
-    StopPluginImpl();
-}
 ```
 
-生命周期规则：
+示例省略了错误日志和业务清理。真实插件应在失败时按已经完成的部分逆序回滚，而不是留下半初始化状态。
 
-1. `Start` 在插件首次绘制前执行，完成回调注册和静态资源初始化；
-2. 不要在 `DllMain` 中加载 DLL、创建线程、注册 Overlay 或执行耗时初始化；
-3. `Stop` 必须可重复调用，并按依赖逆序释放句柄、Hook、线程和日志；
-4. 当前 EventManager 的多数注册接口没有注销句柄，因此插件第一版应被视为“进程生命周期插件”，不支持运行中热卸载；
-5. `Stop` 失败不能让半初始化插件继续运行。目标协议采用 fail-fast，无法恢复的初始化错误应明确记录并终止进程。
+### 4.4 加载校验
 
-## 5. Hook 开发与 ChainHookManager
+RExtCore 在加载任何 DLL 前先验证所有启用插件：
 
-### 5.1 接口边界
+1. `plugins.yaml` 只包含有序 `enabled` 列表；
+2. 每个 `SubPlugins/<name>` 目录存在；
+3. Manifest 的 `name` 与目录名、加载项名称一致；
+4. `rextcoreCompatVersion` 与当前 Core 兼容；
+5. `originalExeSha256` 与 Core Manifest 一致；
+6. `entryDll` 是位于插件目录内的普通 DLL 文件名。
 
-插件应通过导出的 `HookTool::GetChainHookManagerInstance()` 使用统一 Hook 链，不应直接调用 MinHook、Frida 或维护自己的 trampoline。相关头文件：
+随后按 `plugins.yaml` 顺序加载 DLL、解析两个入口，再按同一顺序调用 `RextPlugin_Start`。停止时逆序调用 `RextPlugin_Stop`。RExtCore 不解析子插件依赖、不重新排序，也不保证插件之间的初始化先后关系。
 
-- `RExtCore/HookTool/chain_hook_manager.h`：Hook 注册、注销、事务和 original 句柄；
-- `RExtCore/HookTool/remote_function_type.h`：函数指针包装、Inline/IAT 槽类型和远程调用宏。
+## 5. Hook 开发约定
 
-`ChainHookManager` 自身是 RExtCore 导出对象；`IHookSlot`、`HookSlot` 等是插件和 RExtCore 共同编译的头文件模板/虚接口。双方必须使用同一 SDK 和相同编译器 ABI。
+### 5.1 必须先理解的三层对象
 
-### 5.2 ChainHookManager 公共接口
-
-| 接口 | 语义 |
+| 对象 | 作用 |
 | --- | --- |
-| `StartTransaction` / `EndTransaction` | 开始/结束 Hook 事务；支持嵌套，最外层结束才提交挂起更新 |
-| `RegisterInlineSlot(IHookSlot*)` | 注册 Inline Hook 链节点 |
-| `UnregisterInlineSlot(IHookSlot*)` | 立即移除指定 Inline 节点并重连链 |
-| `RegisterIatSlot(IIatHookSlot*)` | 按模块、DLL、符号解析 IAT，并注册独立 IAT 链节点 |
-| `UnregisterIatSlot(IIatHookSlot*)` | 立即移除指定 IAT 节点并重连或恢复 IAT 原值 |
-| `QueryOriginalFunction(void* target)` | 获取随目标 Hook 链更新的 `OriginalFunctionHandle` |
+| `FunctionPtrItem` | 带类型的远程函数指针，负责调用约定与 ABI 适配 |
+| `HookSlot` / `IatHookSlot` | 一个 Hook 节点，保存 hook、trampoline、original |
+| `ChainHookManager` | 为同一目标函数维护有序调用链、事务提交和 original 查询 |
 
-直接注册时推荐的模式：
+> **性能提示：**`remote_function_type.h` 和 `remote_class_init.h` 的模板会在编译期完成函数指针转换、调用约定识别和函数签名推导。只要使用这些能力，就应按 [2.1.1](#211-hook-类型抽象的优化要求) 开启 `/O2`、`/GL` 并保持 `/LTCG`；否则强转后的函数指针调用可能残留多层无意义的跳转和包装调用，在 Hook 热路径上产生额外开销。
+
+`IHookSlot` 是统一基类。`HookSlot<Func>` 表示 Inline Hook 节点；`IIatHookSlot` 表示 IAT Hook 接口，`IatHookSlot<Func>` 是具体实现。业务代码通常直接使用模板推导构造：
 
 ```cpp
-auto* chain = HookTool::GetChainHookManagerInstance();
-chain->StartTransaction();
-
-const bool inlineRegistered = chain->RegisterInlineSlot(&g_inlineSlot);
-const bool iatRegistered = chain->RegisterIatSlot(&g_iatSlot);
-
-// 即使部分注册失败，也必须结束事务。
-chain->EndTransaction();
-
-if (!inlineRegistered || !iatRegistered) {
-    if (inlineRegistered) {
-        chain->UnregisterInlineSlot(&g_inlineSlot);
-    }
-    if (iatRegistered) {
-        chain->UnregisterIatSlot(&g_iatSlot);
-    }
-    return false;
-}
+HookSlot slot { &Class::m_targetFunction, &MyHook };
+IatHookSlot iat { "", "version.dll", "GetFileVersionInfoW", &MyIatHook };
 ```
 
-规则：
+### 5.2 调用链语义
 
-- 新注册的 Inline 节点追加到目标函数链尾，调用顺序与注册顺序一致；
-- 同一 IAT identity 共用一条 segment，identity 为“目标模块 + 被导入 DLL + 符号”；
-- 目标模块为空字符串表示主程序；模块/DLL 名在 identity 中统一转小写，符号保持原样；
-- 一次 IAT 注册会解析目标模块中匹配 `(dllName, symbol)` 的全部导入槽并纳入同一 segment；
-- `StartTransaction` 与 `EndTransaction` 必须配对；嵌套事务只有最外层结束才提交；
-- 新 IAT segment 的槽写入、original/hooked 状态在 `EndTransaction` 统一提交；
-- `Unregister*` 立即生效，不需要事务包裹；
-- 注销后要主动重连的链指针由管理器处理，插件不要把 `trampoline` 或 `original` 的旧裸指针长期缓存；
-- 不要调用全局 `UnregisterAll`；它不是插件 API，会拆除所有模块的 Hook。
+每个节点有三个入口：
 
-### 5.3 original 句柄
+- `CallHook(...)`：调用当前节点安装的 hook；
+- `CallTrampoline(...)`：调用链中的下一个节点；保留其他 Hook 时必须优先使用；
+- `CallOriginal(...)`：绕过剩余 Hook，直接调用真实函数，仅用于明确要求独占目标的场景。
 
-`OriginalFunctionHandle` 是线程安全的共享状态订阅，不是函数封装本身：
+同一目标函数的 Inline 节点按注册顺序执行。IAT 链按 `(目标模块, 被导入 DLL, 导入符号)` 建立独立 segment，链尾直接接真实函数。`StartTransaction()` / `EndTransaction()` 可以嵌套；只有最外层事务结束才统一提交链和 IAT 槽更新。
+
+### 5.3 推荐的 ClassHookAutoInitializer 写法
 
 ```cpp
-auto original = HookTool::GetChainHookManagerInstance()->QueryOriginalFunction(
-    reinterpret_cast<void*>(&::GetClientRect));
+inline constexpr const char* kHookGroup = u8"Example_FeatureHooks";
 
-if (original.IsHooked()) {
-    using GetClientRectFn = BOOL (__stdcall*)(HWND, LPRECT);
-    auto* originalFn = reinterpret_cast<GetClientRectFn>(original.Get());
-    if (originalFn) {
-        RECT rect{};
-        originalFn(hwnd, &rect);
-    }
-}
-```
-
-语义：
-
-- 即使目标当前未 Hook，也可先取得有效句柄；之后同目标开始 Hook 时会收到更新；
-- `Get()` 返回当前链 original：Inline 场景通常为 trampoline，IAT 场景为真实函数地址；
-- `IsHooked()` 表示目标当前是否处于已提交 Hook 状态；
-- 链拆除后 `Get()` 为 `nullptr`、`IsHooked()` 为 `false`，同一 target 再次 Hook 时状态可复用；
-- 每次调用前重新检查 `Get()`，不要缓存句柄返回的裸函数地址；
-- 句柄和 `ChainHookManager` 由 RExtCore 持有，插件只持有副本。
-
-### 5.4 `IHookSlot`
-
-`IHookSlot` 是所有 Hook 节点的公共基类，槽对象本身不拥有对应 Hook 链的注册状态。
-
-| 成员 | 作用 |
-| --- | --- |
-| `RawPtrItem` | `FunctionPtrItem<void*>` 的公共别名 |
-| `GetHookType()` | 默认返回 `HookSlotType::Inline`；IAT 槽覆盖为 `Iat` |
-| `GetTargetRawFunctionPtr()` | 返回目标函数裸地址；Inline 槽由目标 `FunctionPtrItem` 提供 |
-| `GetRawHook()` | 返回当前 Hook 函数包装 |
-| `GetRawTrampoline()` | 返回链中下一跳；可能在链重连时被修改 |
-| `GetRawOriginal()` | 返回目标链真正 original；IAT 与 Inline 的语义由对应槽维护 |
-
-插件通常不直接实现 `IHookSlot`，而是使用 `HookSlot` 或 `IatHookSlot`。槽对象必须保持进程生命周期或直到成功注销；不得把栈对象或短生命周期成员注册到管理器。
-
-### 5.5 `HookSlot`
-
-`HookSlot<FuncPtr, ForceOverride>` 用于 Inline Hook，模板参数由构造函数自动推导：
-
-```cpp
-inline static HookTool::FunctionPtrItem<decltype(&MyTargetFunction)> g_target =
-    &MyTargetFunction;
-
-inline static HookTool::HookSlot g_hookSlot {
-    &g_target,
-    &MyHookFunction
-};
-```
-
-关键字段：
-
-| 字段 | 语义 |
-| --- | --- |
-| `ItemType` | `FunctionPtrItem<FuncPtr, ForceOverride>` |
-| `targetRef` | 指向真实目标函数包装；不能为空 |
-| `hook` | 当前 Hook 函数 |
-| `trampoline` | 链中下一 Hook 或 original，由管理器维护 |
-| `original` | 当前目标链的真正 original |
-
-关键方法：
-
-- `CallTrampoline(...)`：正常转交给链中下一节点或原函数，Hook 默认应使用它；
-- `CallOriginal(...)`：绕过后续 Hook，只有明确需要原始行为时才使用；
-- `CallHook(...)`：直接调用本槽 Hook，通常不在 Hook 内使用；
-- `GetRaw*`：供 `ChainHookManager` 更新链，插件不要自行改写。
-
-`ForceOverride` 取值为 `FORCE_OVERRIDE_FUNCTION_SIGN::AUTO`、`KEEP` 或 `OVERRIDE`，主要用于 MSVC x86 大对象/非平凡返回值的物理 ABI 选择。只有确认目标真实调用方式与自动判定不一致时才强制覆盖；错误的返回值 ABI 会直接破坏调用栈。
-
-### 5.6 `IIatHookSlot` 与 `IatHookSlot`
-
-`IIatHookSlot` 在 `IHookSlot` 上增加 IAT identity 和解析结果：
-
-| 成员 | 作用 |
-| --- | --- |
-| `GetIatModuleName()` | 要搜索导入表的目标模块；空字符串表示主程序 |
-| `GetIatDllName()` | 被导入 DLL 名称 |
-| `GetIatSymbol()` | 导入符号名称 |
-| `GetIatSlotAddrs()` | 注册后解析出的全部 `void**` IAT 槽 |
-| `SetResolvedIat(...)` | 由 `ChainHookManager` 注册时调用，插件不得主动调用 |
-
-`IatHookSlot<FuncPtr, ForceOverride>` 的构造形式：
-
-```cpp
-inline static HookTool::IatHookSlot g_iatSlot {
-    nullptr,             // target 在注册时由管理器解析
-    "user32.dll",        // 被导入 DLL
-    "GetClientRect",     // 导入符号
-    &MyIatHookFunction
-};
-```
-
-字段：
-
-- `target`：解析后的真实函数地址，注册前为空；
-- `hook`：IAT Hook 函数；
-- `trampoline`：同一 IAT identity 的下一节点或真实函数；
-- `original`：真实函数地址，不随 Inline trampoline 变化；
-- `m_moduleName` / `m_dllName` / `m_symbol`：identity 字符串副本；
-- `m_iatSlotAddrs`：本次解析命中的全部 IAT 槽。
-
-Hook 函数签名必须与目标函数物理 ABI 完全一致。x86 下要明确 `__cdecl`、`__stdcall`、`__thiscall` 等调用约定；大对象/非平凡返回值可能需要正确的 `ForceOverride` 或专用 ABI 包装。不要用 `reinterpret_cast` 绕过签名不匹配，也不要把 C++ 成员函数直接冒充普通函数。
-
-### 5.7 推荐的分组注册方式
-
-多个槽应通过 `ClassHookAutoInitializer` 分组，由 `ClassHookInitManager::InitHookGroup()` 统一提交。这样可以避免每个槽各自开启事务，并让 Hook 组与 RemoteClass 初始化依赖绑定。
-
-```cpp
-class MyHookEntry
-    : public HookTool::ClassHookAutoInitializer<MyHookEntry> {
+class ExampleHookEntry
+    : private Game::SomeClass,
+      public HookTool::ClassHookAutoInitializer<ExampleHookEntry, Game::SomeClass> {
 public:
-    static int __cdecl MyHookFunction(int value) {
-        return g_hookSlot.CallTrampoline(value);
-    }
+    void SomeHook(Ogre::String& value);
 
-    inline static HookTool::FunctionPtrItem<decltype(&MyHookFunction)> g_target{};
-    inline static HookTool::HookSlot g_hookSlot{&g_target, &MyHookFunction};
+    inline static HookTool::HookSlot Some {
+        &Game::SomeClass::m_someFunction,
+        &SomeHook
+    };
 
-    inline static bool m_isClassHookRegistered = []() {
-        using Resource = HookTool::ClassHookResource<MyHookEntry>;
-        Resource::m_hookGroupName = "MyPluginHooks";
-        Resource::m_groupHooks = {&g_hookSlot};
-        return true;
-    }();
-};
-
-// Start 阶段，且 RemoteClass 目标函数地址已经就绪后：
-HookTool::ClassHookInitManager::Instance().InitHookGroup("MyPluginHooks");
-```
-
-`ClassHookResource<Derived>` 提供 `m_hookGroupName`、`m_groupHooks`、`m_isClassHooked`。`ClassHookAutoInitializer` 当前最多允许一个非 Hook 基类，并要求该基类对应的 `RemoteClassInitResource<Base>::m_isClassInitialized` 已完成。Hook 组初始化本身会开启/结束事务。
-
-分组辅助是一次性设计：`m_isClassHooked` 置位后不会由 `UnregisterInlineSlot` / `UnregisterIatSlot` 自动复位，也没有“卸载整个 Hook 组”的公共接口。需要运行中反复启用/禁用 Hook 的插件，应直接管理各槽的注册状态，并自行从 `ClassHookResource::m_groupHooks` 注销已注册槽；不要依赖重复调用 `InitHookGroup` 完成重装。
-
-## 6. RemoteClass 初始化辅助
-
-`RExtCore/HookTool/remote_class_init.h` 是可选辅助头文件，不是实现 Hook 的强制入口。它适合把 RVA、导出符号、虚表和 Hook 槽的初始化组合成可分组、可检查依赖的静态声明；目标函数未定义时也可以继续使用 `HookSlot` 和手工初始化 `FunctionPtrItem`。
-
-### 6.1 RemoteClass 声明
-
-一个最小的 RVA 初始化包装类：
-
-```cpp
-class MyRemoteClass
-    : public HookTool::RemoteClassAutoInitializer<MyRemoteClass> {
-public:
-    static int __cdecl MyFunction(int value) {
-        return HookTool::INVOKE_REMOTE_STATIC(
-            g_function, MyFunction, value);
-    }
-
-    inline static HookTool::FunctionPtrItem<decltype(&MyFunction)> g_function = nullptr;
-
-    inline static bool m_isClassInitResourceRegistered = []() {
-        using Resource = HookTool::RemoteClassInitResource<MyRemoteClass>;
-        Resource::m_isClassInitialized = false;
-        Resource::m_moduleName = nullptr; // nullptr / 空字符串 = 主程序
-        Resource::m_importRVA = {
-            { MY_GAME_BUILD_RVA, &g_function },
-        };
-        Resource::m_isClassRegistered = true;
+    static inline bool m_isClassHookRegistered = []() {
+        using HookRC = HookTool::ClassHookResource<ExampleHookEntry>;
+        HookRC::m_hookGroupName = kHookGroup;
+        HookRC::m_groupHooks = { &Some };
         return true;
     }();
 };
 ```
 
-`RemoteClassInitResource<Derived>` 字段：
+要点：
 
-| 字段 | 作用 |
-| --- | --- |
-| `m_moduleName` | 目标模块名；空表示主程序 |
-| `m_importSymbol` | 通过 `GetSymbolProc` 初始化的导出符号列表 |
-| `m_importRVA` | 通过模块基址 + RVA 初始化的函数地址列表 |
-| `m_importVTable` | 先取得 vtable 基址，再按字节偏移取得虚函数地址 |
-| `m_isClassRegistered` | 标记该类已经声明初始化资源 |
-| `m_isClassInitialized` | 初始化完成标志；未声明资源的类默认视为已初始化 |
+- Hook 类的 this 布局必须与 ABI 基类一致；`ClassHookAutoInitializer` 目前只允许一个非 Hook 父类；
+- `m_isClassHookRegistered` 是框架约定的静态注册哨兵，必须保留该名称；
+- `ClassHookResource<Derived>::m_groupHooks` 必须登记全部需要同组安装/卸载的槽；
+- `RemoteClassAutoInitializer` 用于解析符号、RVA 或 vtable 偏移，不能代替 Hook 分组管理。
 
-两个可选头文件级管理器的常用接口：
-
-| 类 | 接口 | 作用 |
-| --- | --- | --- |
-| `RemoteClassInitManager` | `Instance()` | 取得当前 DLL 内的辅助初始化管理器 |
-| `RemoteClassInitManager` | `InitModuleClass(name)` | 执行指定模块的 RemoteClass 初始化；`nullptr` 表示主程序 |
-| `RemoteClassInitManager` | `InitAll()` | 执行当前 DLL 已登记的全部 RemoteClass 初始化 |
-| `ClassHookInitManager` | `Instance()` | 取得当前 DLL 内的 Hook 组管理器 |
-| `ClassHookInitManager` | `InitHookGroup(name)` | 批量注册指定组内的 Inline/IAT 槽 |
-| `ClassHookInitManager` | `InitAll()` | 批量注册当前 DLL 的所有 Hook 组 |
-
-`RemoteClassAutoInitializer<Derived, Bases...>` 会先检查 `Bases...` 的初始化状态，再初始化当前类的符号、RVA 和 vtable 条目。插件可在 `Start` 阶段调用：
+### 5.4 初始化与卸载顺序
 
 ```cpp
-auto& remote = HookTool::RemoteClassInitManager::Instance();
-if (!remote.InitModuleClass("OgreMain.dll")) {
-    return false;
+bool StartHooks() {
+    auto& remote = HookTool::RemoteClassInitManager::Instance();
+    if (!remote.InitModuleClass(u8"OgreMain.dll")) return false;
+    if (!remote.InitModuleClass(nullptr)) return false;
+
+    return HookTool::ClassHookInitManager::Instance()
+        .InitHookGroup(kHookGroup);
 }
-if (!remote.InitModuleClass(nullptr)) { // 主程序
-    return false;
+
+void StopHooks() {
+    HookTool::ClassHookInitManager::Instance()
+        .UninitHookGroup(kHookGroup);
 }
 ```
 
-`InitModuleClass(name)` 只执行模块名精确匹配的任务；`nullptr` 匹配 `m_moduleName == nullptr` 或空字符串。插件需要时也可使用 `InitAll()`，但大型插件应优先按模块初始化，减少不必要的解析。
+每个业务分组使用唯一名称。`RextPlugin_Stop` 必须按启动逆序对每个组调用 `UninitHookGroup()`，并检查返回值。未初始化的组视为成功；安装失败时框架会尝试回滚该组已经登记的槽。不得在 Hook 仍安装时析构静态 `HookSlot` 或卸载所属 DLL。
 
-### 6.2 RemoteClass 与 Hook 的依赖顺序
+### 5.5 直接使用 ChainHookManager
 
-通常顺序是：
-
-1. 完成插件自身配置和模块地址解析；
-2. 执行 `RemoteClassInitManager::InitModuleClass(...)`，填充目标函数指针；
-3. 执行 `ClassHookInitManager::InitHookGroup(...)`，注册 Hook 槽；
-4. 只有 Hook 组成功后才启动依赖这些 Hook 的业务逻辑。
-
-`ClassHookAutoInitializer<Derived, Base>` 只检查 `Base` 的 RemoteClass 初始化，不会替插件完成 `InitModuleClass`。如果 Hook 槽的 `FunctionPtrItem` 仍为空，`RegisterInlineSlot` 会失败；IAT 槽则可以由管理器自行解析导入表。
-
-### 6.3 可选远程调用宏
-
-`remote_function_type.h` 还提供：
-
-- `INVOKE_REMOTE_VIRTUAL(vtableOffset, FuncName, ...)`：通过 vtable 偏移调用虚函数；
-- `INVOKE_REMOTE_MEMBER(AddressOrItem, FuncName, ...)`：调用指定成员函数，自动传入 `this`；
-- `INVOKE_REMOTE_STATIC(AddressOrItem, FuncName, ...)`：调用静态/全局目标函数；
-- `INVOKE_REMOTE_SIGNATURE(AddressOrItem, Signature, ...)`：使用显式签名调用。
-
-这些宏依赖正确的物理调用约定和返回 ABI。只有在 `AbiAligner` 已验证目标布局、函数签名和 x86 调用约定后才能使用；升级游戏构建或更改 RVA 必须重新验证。
-
-
-## 7. Overlay 开发
-
-### 7.1 由 RExtCore 持有唯一 ImGui 上下文
-
-所有 Overlay 绘制都在游戏主线程的 DX9 Present 或 OpenGL SwapBuffers 路径中执行。插件不得：
-
-- 调用 `ImGui::CreateContext` / `DestroyContext`；
-- 初始化任何 ImGui backend；
-- 调用 `ImGui_ImplWin32_NewFrame`、`ImGui_ImplDX9_NewFrame`、`ImGui_ImplOpenGL3_NewFrame`；
-- 调用 `ImGui::NewFrame`、`ImGui::Render`；
-- 自行 hook `Present`、`SwapBuffers` 或游戏窗口过程；
-- 修改 `io.IniFilename`、`io.DisplaySize` 或 backend 的窗口状态。
-
-绘制回调必须使用传入的 `ImGuiContext*`。不要长期保存 context 给其他线程，也不要在回调外直接访问 ImGui 全局状态。
-
-### 7.2 字体和样式初始化
-
-插件字体应在 `RegisterImGuiInitCallback` 中、当前 context 第一次 `NewFrame` 前添加。回调只在首次初始化时运行一次；如果 ImGui 已经完成初始化，再注册会返回 `false`。因此插件必须在首次 Overlay 帧之前完成注册。
+手工注册时：
 
 ```cpp
-static std::filesystem::path g_fontPath;
-static ImFont* g_pluginFont = nullptr;
+auto* hooks = HookTool::GetChainHookManagerInstance();
+hooks->StartTransaction();
+const bool registered = hooks->RegisterInlineSlot(&slot);
+hooks->EndTransaction();
 
-void __stdcall OnImGuiInit(ImGuiContext* context, void* userData) {
-    (void)userData;
-    ImGui::SetCurrentContext(context);
+// Later, before destroying slot:
+hooks->StartTransaction();
+hooks->UnregisterInlineSlot(&slot);
+hooks->EndTransaction();
+```
 
+`QueryOriginalFunction(target)` 返回 `OriginalFunctionHandle`。它提供无锁的 `Get()` 和 `IsHooked()`，并随链创建/拆除同步；句柄失效后 `Get()` 返回 `nullptr`。`OriginalFunctionState` 是该句柄共享的底层状态，业务代码通常不需要直接操作。
+
+### 5.6 IAT Hook
+
+`IatHookSlot` 需要提供：
+
+- `moduleName`：目标模块；空字符串表示主程序；
+- `dllName`：被导入 DLL；
+- `symbol`：导入符号；
+- `hookFn`：与目标签名一致的函数。
+
+注册后由 `ChainHookManager` 解析并填充真实函数地址和 IAT 槽列表。与 Inline Hook 相同，槽对象必须在注销成功后才能释放。IAT segment 与 Inline 链解耦，链尾直接调用真实函数。
+
+## 6. Overlay 开发
+
+### 6.1 context 与线程所有权
+
+ImGuiContext 和 DX9/OpenGL backend 由 RExtCore 在游戏渲染线程管理。SDK 不提供 `GetImGuiContext()`，子插件不得缓存或跨线程使用 context。允许使用 context 的两个窗口是：
+
+1. `RegisterImGuiInitCallback()` 注册的一次性初始化回调；
+2. `RegisterUIDrawCallback()` 注册的绘制回调。
+
+在回调中如果 `ImGui::GetCurrentContext() != context`，可以临时调用 `ImGui::SetCurrentContext(context)`，返回时不要修改全局当前 context 用于其他线程。
+
+### 6.2 初始化字体和样式
+
+```cpp
+void __stdcall OnInitImGui(ImGuiContext* context, void* userData) {
+    if (ImGui::GetCurrentContext() != context) {
+        ImGui::SetCurrentContext(context);
+    }
     ImGuiIO& io = ImGui::GetIO();
-    g_pluginFont = io.Fonts->AddFontFromFileTTF(
-        g_fontPath.u8string().c_str(),
+    ImFont* font = io.Fonts->AddFontFromFileTTF(
+        u8"C:/Path/To/Font.ttf",
         18.0f,
         nullptr,
-        io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
-
-    ImGui::GetStyle().WindowRounding = 6.0f;
+        io.Fonts->GetGlyphRangesChineseFull());
+    if (font) {
+        io.FontDefault = font;
+    }
 }
+
+Overlay::GetOverlayManagerInstance()->RegisterImGuiInitCallback(
+    OnInitImGui,
+    nullptr);
 ```
 
-规则：
+回调在 backend 初始化后、当前 context 第一次 `NewFrame()` 前执行一次。只在这里增加字体、合并字体或设置基础样式；不要 Begin/End 窗口，也不要把 context 保存到全局供其他线程使用。当前接口没有单独的注销函数，因此 `userData` 必须活到回调执行完成，插件应在 `RextPlugin_Stop` 前仍保证其有效。
 
-- 字体文件路径由插件自己解析，并保证在回调执行时有效；
-- `AddFontFromFileTTF` 失败时 `g_pluginFont` 可能为空，应回退到 RExtCore 默认字体；
-- 插件不调用 `io.Fonts->Build()`；由 RExtCore 的 backend/首帧流程负责 atlas 构建；
-- 在绘制中使用 `ImGui::PushFont(g_pluginFont)` / `ImGui::PopFont()` 成对切换字体；
-- 插件自定义 style 应 Push/Pop 平衡，或只设置本窗口局部样式；
-- 不要把 ImGui 对象、`std::function` 捕获对象或字体资源放到可能先卸载的 DLL 内存中。
-
-### 7.3 注册普通 UI
+### 6.3 普通 UI 绘制
 
 ```cpp
-static uint32_t g_drawHandle = 0;
-
-void DrawMyOverlay(ImGuiContext* context) {
-    ImGui::SetCurrentContext(context);
-
-    if (g_pluginFont) {
-        ImGui::PushFont(g_pluginFont);
+void DrawHud(ImGuiContext* context) {
+    if (ImGui::GetCurrentContext() != context) {
+        ImGui::SetCurrentContext(context);
     }
 
-    ImGui::SetNextWindowPos(ImVec2(40.0f, 120.0f), ImGuiCond_FirstUseEver);
-    ImGui::Begin(u8"My Plugin", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+    ImGui::SetNextWindowBgAlpha(0.75f);
+    ImGui::Begin(u8"HUD", nullptr,
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize);
     ImGui::TextUnformatted(u8"Hello");
     ImGui::End();
+}
 
-    if (g_pluginFont) {
-        ImGui::PopFont();
+uint32_t drawHandle = 0;
+Overlay::GetOverlayManagerInstance()->RegisterUIDrawCallback(
+    DrawHud,
+    Overlay::UIFlags::None,
+    drawHandle);
+```
+
+`DrawCallback` 始终在游戏主线程、当前 ImGui 帧内执行。注册/注销和交互状态修改会排队，在 RExtCore 下一次安全冲刷点生效。句柄稳定且不复用，0 表示无效句柄。普通 UI 默认不接管输入。
+
+`UIFlags`：
+
+| 值 | 含义 |
+| --- | --- |
+| `None` | 只绘制，不主动接管键鼠 |
+| `Interactive` | 注册后初始进入交互状态 |
+| `DrawAfterConfig` | 在 Config 主窗口之后绘制，适合 Config 预览控件 |
+
+交互状态可以动态切换：
+
+```cpp
+overlay->SetUIDrawCallbackInteractive(drawHandle, true);
+// ... later
+overlay->SetUIDrawCallbackInteractive(drawHandle, false);
+```
+
+`IsUIInteractive()` 返回全局交互状态；它由所有交互 UI 共同维护，不能假设只代表当前插件。
+
+### 6.4 Config 页面
+
+```cpp
+void DrawExampleConfig(ImGuiContext* context) {
+    if (ImGui::GetCurrentContext() != context) {
+        ImGui::SetCurrentContext(context);
     }
+    ImGui::TextWrapped(u8"Example plugin settings");
 }
 
-bool RegisterOverlay() {
-    auto* overlay = Overlay::GetOverlayManagerInstance();
+Overlay::ConfigPage page;
+page.title = u8"Example";       // UTF-8，OverlayManager 持有副本
+page.drawFn = DrawExampleConfig;
+page.configFile = g_config;     // 可绑定 ConfigManager 文件句柄
 
-    if (!overlay->RegisterImGuiInitCallback(&OnImGuiInit, nullptr)) {
-        return false;
-    }
-
-    return overlay->RegisterUIDrawCallback(
-        &DrawMyOverlay,
-        Overlay::UIFlags::None,
-        g_drawHandle);
-}
+uint32_t pageHandle = 0;
+overlay->RegisterConfigPage(page, pageHandle);
 ```
 
-`RegisterUIDrawCallback` 的语义：
+Config 页回调只负责绘制页面内容：
 
-- 可在任意线程调用，注册任务在 Overlay 下一帧冲刷后生效；
-- 回调顺序等于成功注册顺序；
-- 每个注册获得稳定、不复用的 `uint32_t` handle；
-- 注销延迟生效，不能假设调用返回后当前帧立即停止回调；
-- `UIFlags::Interactive` 表示注册时就需要键鼠交互；
-- 普通展示窗口使用 `UIFlags::None`。
+- 不要自行 Begin/End 页签容器；
+- 不要重复创建主 Config 窗口；
+- 不要处理主窗口滚动和标签切换；
+- 控件修改后直接调用 ConfigManager 保存，或修改已明确允许实时变化的业务状态；
+- `IsConfigPageExpanded(pageHandle)` 可用于只在当前页展开时绘制预览或拖动控件。
 
-窗口位置需要自行确定，不要依赖其他插件最后设置的 ImGui 光标或窗口栈状态。需要保存位置时继续使用窗口内部状态；RExtCore 负责 `rextcore_imgui.ini` 的路径和持久化。
+`SetConfigWindowVisible()` 只打开/关闭主配置窗口。默认快捷键由 RExtCore 统一管理，子插件不需要注册同一快捷键。
 
-### 7.4 动态管理 Interactive 状态
-
-插件应自己判断其 UI 何时可操作。例如窗口平时只读，打开编辑模式时切换 Interactive：
+### 6.5 非阻塞消息与延迟绘制
 
 ```cpp
-overlay->SetUIDrawCallbackInteractive(g_drawHandle, editMode);
+overlay->PostOverlayMessage(u8"Export completed", 4.0f);
+overlay->PostDrawTask([](ImGuiContext* context) {
+    // Runs later in the game-thread frame, not at the PostDrawTask call site.
+});
 ```
 
-该调用可在任意线程执行，并在下一帧生效。不得把 Interactive 永久设为 `true` 来“顺便获得鼠标”，否则游戏输入会一直被抑制。OverlayManager 会汇总内置配置窗口和所有 Interactive UI，InputManager 据此统一处理 OIS 输入抑制与系统光标，不需要插件调用 `ShowCursor`。
+`PostOverlayMessage()` 立即返回，消息由 Overlay 队列异步展示、按时间淡出，最多保留固定数量的最新消息。`PostDrawTask()` 也会排队到后续游戏主线程帧，不应把关键业务状态更新或资源释放只放在该回调中；插件停止前应确保生命周期足以覆盖已经提交的任务。
 
-### 7.5 注册 Config 页
+### 6.6 文本输入、locale 与 Config 可见性
 
-Config 页只负责绘制页签内容。RExtCore 已创建外层窗口、页签、滚动区域和标题，插件不得再调用 `Begin` / `End` 包住整个页面。
+`RegisterOverlayTextInputCallback()` 在交互 UI 的 `io.WantTextInput` 状态变化时通知平台输入后端。TSF/TextStore 等不自然产生 `WM_CHAR` 的路径，可通过 `AddTextInputCharactersUTF16()` 把已经提交的字符送入当前 ImGui 输入框。回调只表示“是否希望文本输入”，不等于 Overlay 已获得系统焦点。
+
+推荐语言接口：
 
 ```cpp
-static uint32_t g_configPageHandle = 0;
+const char* localeTag = overlay->GetCurrentLocaleTag(); // u8"en" / u8"zh-CN"
 
-void DrawMyConfigPage(ImGuiContext* context) {
-    ImGui::SetCurrentContext(context);
-
-    auto* config = Config::GetConfigManagerInstance();
-    const bool oldValue = config->ReadBool(
-        g_configHandle, {u8"General", u8"Enabled"}, true);
-    bool value = oldValue;
-    if (ImGui::Checkbox(u8"Enabled", &value) && value != oldValue) {
-        config->WriteBool(g_configHandle, {u8"General", u8"Enabled"}, value);
-    }
+void __stdcall OnLocaleChanged(const char* tag, void* userData) {
+    // Rebuild translated strings stored by the plugin.
 }
+uint32_t localeHandle = 0;
+overlay->RegisterLocaleChangedCallback(OnLocaleChanged, nullptr, localeHandle);
+```
 
-void RegisterConfigUi() {
-    Overlay::ConfigPage page;
-    page.title = u8"My Plugin"; // OverlayManager 保存 std::string 副本
-    page.drawFn = &DrawMyConfigPage;
-    page.configFile = g_configHandle;
+注册成功后回调会立即收到当前值一次，之后只在语言实际变化时通知。子插件不要每帧比较 locale 字符串；在回调中统一刷新自己的文本对象即可。`configFile` 不属于 Overlay 的全局语言配置，插件自己的页面翻译状态亦由插件维护。
 
-    Overlay::GetOverlayManagerInstance()->RegisterConfigPage(
-        page, g_configPageHandle);
+## 7. Config 服务
+
+### 7.1 文件句柄
+
+```cpp
+Config::ConfigManager* config = Config::GetConfigManagerInstance();
+
+Config::ConfigFileHandle handle = config->RegisterConfigFile(
+    configDir / std::filesystem::u8path(u8"example.yaml"));
+if (handle == 0) {
+    // fail fast / rollback
 }
 ```
 
-`ConfigPage::title` 在注册时复制，调用方可在函数返回后释放原字符串。Config 页的持久化仍由插件调用 ConfigManager 完成，RExtCore 不会猜测控件与 YAML 键的映射。
+同一规范化路径会被共享，内部引用计数管理生命周期。`RegisterConfigFile()` 会按需创建父目录和空文件。插件停止时必须调用 `UnregisterConfigFile(handle)`；最后一个引用注销后文件状态才释放。
 
-### 7.6 文本输入、IME 与语言
-
-标准 ImGui `InputText` 在 Interactive 状态下由 RExtCore 的窗口消息链处理。需要 TSF/TextStore 协同的插件可以注册文本输入状态回调：
+### 7.2 读取与写入
 
 ```cpp
-void __stdcall OnOverlayTextInput(bool wantsTextInput, void* userData) {
-    // 切换插件的平台 IME 接管状态；不得在此阻塞。
-}
+bool enabled = config->ReadBool(handle, {u8"Feature", u8"Enabled"}, true);
+int limit = config->ReadInt(handle, {u8"Feature", u8"Limit"}, 10);
+std::string path = config->ReadString(
+    handle, {u8"Paths", u8"Output"}, u8"");
+std::vector<std::string> patterns = config->ReadStringList(
+    handle, {u8"UTF8", u8"Patterns"}, u8"");
+
+config->WriteBool(handle, {u8"Feature", u8"Enabled"}, enabled);
+config->WriteStringList(handle, {u8"UTF8", u8"Patterns"}, patterns);
 ```
 
-当系统输入服务只能提交最终 UTF-16 文本时，可在上述回调的 `wantsTextInput == true` 生命周期内调用：
+可用类型为 `std::string`、`std::vector<std::string>`、`int`、`float`、`bool`。键路径是 `std::vector<std::string>`，每个元素是一层 YAML 映射键。路径和文本均按 UTF-8 处理。
+
+写入设计为定点编辑 YAML 字节，尽量保留键上方注释、行尾注释、空行和 CRLF；缺失键可自动补齐。flow map、类型冲突或无法安全插入的结构会返回 `false` 并且不落盘。写入返回 `true` 代表文件操作和校验成功，不代表通知回调已经执行。
+
+### 7.3 变更通知
 
 ```cpp
-overlay->AddTextInputCharactersUTF16(text, length);
-```
-
-该接口必须在游戏主线程、当前 Overlay 文本输入过程中调用。普通插件优先使用 ImGui 自带的 `InputText` 和 RExtCore 默认 IME 路径。
-
-Overlay 推荐语言通过以下接口获取和订阅：
-
-```cpp
-const char* localeTag = overlay->GetCurrentLocaleTag(); // "en" 或 "zh-CN"
-```
-
-`RegisterLocaleChangedCallback` 注册成功后会先收到当前语言一次，之后仅在用户实际切换并保存成功时通知。回调在游戏主线程执行，`localeTagUtf8` 在进程生命周期内有效。推荐在回调中一次性重建插件的 `std::string` 文本表，避免每帧比较字符串。
-
-### 7.7 跨线程绘制控制
-
-`PostDrawTask` 是“任意线程 -> 游戏主线程 Overlay 帧”的一次性控制命令通道。任务在 `NewFrame` 后、普通绘制回调前执行，适合刷新 UI 缓存、提交一次性 UI 状态变化。
-
-它不是业务数据反向通道，也不替代插件自己的业务同步。任务中不要阻塞、等待游戏线程或执行长耗时操作。子插件业务线程持续发布数据时，应自行使用范围明确的数据队列或三缓冲。
-
-## 8. ConfigManager
-
-每个插件应使用自己的 YAML，例如 `RExtPlugins/config/EnhancedUX/enhanced_ux.yaml`。ConfigManager 支持多文件、共享路径引用计数、缺失文件自动创建和注释尽量保留的定点写回，适合作为插件默认配置入口。
-
-```cpp
-Config::ConfigFileHandle g_configHandle = 0;
-
-bool InitConfig() {
-    std::filesystem::path modulePath;
-    if (!HookTool::GetModuleFilePath(
-            reinterpret_cast<uintptr_t>(&RextPlugin_Start), modulePath)) {
-        return false;
-    }
-
-    const std::filesystem::path pluginDir = modulePath.parent_path();
-    const std::filesystem::path configDir =
-        pluginDir.parent_path().parent_path() / u8"config" / pluginDir.filename();
-
-    g_configHandle = Config::GetConfigManagerInstance()->RegisterConfigFile(
-        configDir / u8"enhanced_ux.yaml");
-    if (g_configHandle == 0) {
-        return false;
-    }
-
-    bool enabled = Config::GetConfigManagerInstance()->ReadBool(
-        g_configHandle, {u8"General", u8"Enabled"}, true);
-    (void)enabled;
-    return true;
-}
-```
-
-`RegisterConfigFile` 在文件或父目录缺失时会自动创建。读取不存在或类型不匹配的键会返回调用方传入的默认值。写回示例：
-
-```cpp
-auto* config = Config::GetConfigManagerInstance();
-config->WriteString(
-    g_configHandle,
-    {u8"Overlay", u8"Font"},
-    u8"msyh.ttc");
-config->WriteFloat(
-    g_configHandle,
-    {u8"Overlay", u8"Opacity"},
-    0.85f);
-```
-
-写回规则：
-
-- 标量定点编辑会保留文件原有注释、空行和 CRLF；
-- 列表写回会保留键上方注释，但列表内部注释不保证保留；
-- flow map、类型不匹配等无法安全定位的结构会返回 `false`，不会强行重写文件；
-- 所有字符串按 UTF-8 解释，路径优先使用 `std::filesystem::path`；
-- 返回 `false` 表示磁盘写入或写后校验失败，UI 应保留原值或显示错误；
-- 同一路径重复注册共享 handle 和引用计数，最终由每个持有者分别注销。
-
-配置变更订阅：
-
-```cpp
-uint32_t g_configChangedHandle = 0;
-
+uint32_t callbackHandle = 0;
 config->RegisterConfigChangedCallback(
-    g_configHandle,
-    [](Config::ConfigFileHandle handle, const std::vector<std::string>& keys) {
-        // 游戏主线程；按 keys 更新插件运行状态。
+    handle,
+    [](Config::ConfigFileHandle file, const std::vector<std::string>& keys) {
+        // Game main thread: refresh plugin state from file.
     },
-    g_configChangedHandle);
+    callbackHandle);
+
+config->UnregisterConfigChangedCallback(callbackHandle);
 ```
 
-回调只在 RExtCore 游戏主循环调用 `FlushPendingCallbacks()` 后执行。插件不需要自己启动冲刷循环；测试工程可以手动冲刷。注销使用 `UnregisterConfigChangedCallback(g_configChangedHandle)`。
+任意线程都可以提交注册/注销。RExtCore 在主循环冲刷通知队列后执行回调。`Write*` 的 `keys` 表示本次修改路径；`Reload()` 使用空 `keys` 表示整文件可能变化。不要在 Config 回调中执行阻塞 I/O、等待游戏线程或再次触发大量同步写盘。
 
-升级规则：
+`Init()` 和 `FlushPendingCallbacks()` 是 RExtCore 宿主 API，不属于导出的 SDK 接口，子插件不应调用。
 
-- 每个新增字段都必须在代码中提供合理默认值；
-- 工具箱不负责把新字段自动补到所有旧用户配置；
-- 不要因为缺键就覆盖整份用户 YAML；
-- `payload/config/` 只提供首次安装的默认文件，用户修改后的配置不参与运行期完整性校验；
-- 不在 Manifest 中声明的运行时新配置文件可以在首次使用时由插件和 ConfigManager 创建。
+## 8. Event 服务
 
-## 9. InputManager
+### 8.1 生命周期与 UI 状态
 
-InputManager 是 RExtCore 唯一的 OIS 键鼠策略入口。插件不得再 hook OIS、系统鼠标计数或游戏原始键处理来实现 Overlay 输入抑制。
+`EventManager` 提供以下分类的注册/注销接口：
 
-### 9.1 观察按键
+| 分类 | 回调时机 |
+| --- | --- |
+| Loop | 每帧游戏主循环 |
+| StartLoop / EndLoop | 主循环启动边界和结束边界 |
+| StartSwitchMap / EndSwitchMap | 地图切换开始和结束 |
+| StartGameDeinit / EndGameDeinit | 游戏业务反初始化边界 |
+| MapView / ChatLogView / InventoryView | 游戏 UI 状态变化 |
+| MenuSystem | 游戏菜单系统状态变化 |
+
+UI 状态使用 `GameOverlayStatus`：
 
 ```cpp
-uint32_t g_keyHandle = 0;
-
-void __stdcall OnKeyEvent(const Input::KeyEvent& event, void* userData) {
-    if (event.action == Input::KeyAction::Pressed &&
-        event.key == ImGuiKey_F5) {
-        // 只观察，不得阻塞本次输入。
-    }
-}
-
-Input::GetInputManagerInstance()->RegisterKeyEventCallback(
-    &OnKeyEvent, nullptr, g_keyHandle);
+enum GameOverlayStatus {
+    Invalid = -1,
+    Opening = 0,
+    Opened = 1,
+    Closing = 2,
+    Closed = 3
+};
 ```
 
-- 观察回调是纯观察，不允许修改本次输入是否进入游戏；
-- 回调在游戏主线程的 OIS 输入回调内同步执行，不得阻塞或做重活；
-- `ImGuiKey` 是统一键位表示，`nativeOisKey` 仅用于诊断；
-- 注册/注销可来自任意线程，由 RExtCore 游戏主循环冲刷；
-- 注销使用 `UnregisterKeyEventCallback(handle)`。
-
-### 9.2 临时捕获游戏输入
-
-插件自己的模态 UI 或快捷键编辑状态需要阻止 OIS 输入进入游戏时，使用独立 capture：
+`InventoryView` 直接关闭时可能跳过 `Closing`。如果业务只允许完全打开状态，应明确判断 `Opened`，不要接受 `Opening`。
 
 ```cpp
-uint32_t g_captureHandle = 0;
-Input::GetInputManagerInstance()->AcquireGameInputCapture(
-    Input::InputDeviceFlags::Keyboard | Input::InputDeviceFlags::Mouse,
-    g_captureHandle);
-
-// 状态结束时必须释放，重复 Stop 前先判断 handle != 0。
-Input::GetInputManagerInstance()->ReleaseGameInputCapture(g_captureHandle);
+uint32_t menuHandle = 0;
+Event::GetEventManagerInstance()->RegisterMenuSystemStatusChangedCallback(
+    [](Event::GameOverlayStatus status) {
+        if (status == Event::GameOverlayStatus::Opened) {
+            // Menu fully opened: hide/disable game-space controls.
+        }
+    },
+    menuHandle);
 ```
 
-为避免 handle 泄漏，建议在插件内封装 RAII 对象，并让析构调用 release。
+回调注册和注销通过队列提交，在游戏主线程执行。停止插件时必须注销所有句柄。不要等待 `EndLoop` 去代替 `RextPlugin_Stop`，也不要在回调中执行长时间阻塞操作。
 
-`AcquireGameInputCapture` 只控制 OIS 游戏输入，不接管 WndProc，也不会自动显示系统光标。Overlay Interactive 是 InputManager 的独立内置来源；配置窗口或 Interactive UI 打开时，不需要插件重复 capture。`SendGameKeyEvent` 只允许游戏主线程调用，普通插件不应使用它绕过输入策略。
-
-## 10. EventManager 与窗口消息
-
-### 10.1 游戏生命周期回调
-
-```cpp
-auto* events = Event::GetEventManagerInstance();
-events->RegisterLoopCallback([]() {
-    // 每个游戏主循环帧执行。
-});
-events->RegisterStartLoopCallback([]() {
-    // 主循环启动前执行一次。
-});
-events->RegisterEndLoopCallback([]() {
-    // 主循环退出时执行一次。
-});
-```
-
-这些注册接口通过任务队列提交，当前没有对应的注销句柄。每帧回调必须简短；不要在回调内阻塞等待另一个线程。插件若需要运行中停用逻辑，应使用自己的状态开关，不能依赖卸载 DLL。
-
-### 10.2 任意线程回到游戏主线程
+### 8.2 主线程任务与窗口消息
 
 ```cpp
 Event::GetEventManagerInstance()->PostMainThreadTask([]() {
-    // 在游戏主线程执行，不得同步等待本任务完成。
+    // Queued to the game main thread; returns before execution.
 });
 ```
 
-该接口适合一次性操作投递，不代表一个通用双向消息总线。持续数据同步仍由插件按业务选择合适的数据结构。
-
-### 10.3 窗口消息处理器
+窗口消息处理器签名为：
 
 ```cpp
-static LRESULT __stdcall OnMyWindowMessage(
-    HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, bool& handled) {
-    if (msg == WM_APP + 100) {
-        handled = true;
-        return 0;
+using WindowMessageHandleFunction =
+    std::function<LRESULT __stdcall(HWND, UINT, WPARAM, LPARAM, bool&)>;
+```
+
+通过 `RegisterWindowMessageHandleFunction()` 注册。优先级使用 `uint32_t`；数值越小越先执行，同一优先级严格保持注册顺序。RExtCore 使用以下锚点：
+
+- `kWindowMessagePriorityPreInput = 0x10000000`（Overlay 热键等前置处理）；
+- `kWindowMessagePriorityOverlayInput = 0x20000000`（ImGui 输入链）；
+- `kWindowMessagePriorityDefault = 0x80000000`（普通插件）。
+
+只有确实需要抢在默认流程前处理时才使用低数值优先级。处理器返回 `LRESULT`，并通过引用参数 `handled` 表示是否终止后续处理。不要无差别吞掉输入、焦点、绘制尺寸或切图相关消息；无法识别的消息应保持 `handled=false`。
+
+`InstallWndProcBase()` 由 RExtCore 的窗口 Hook 调用，不属于子插件 SDK API。子插件只注册处理器，不重复安装 WndProc。
+
+## 9. Input 服务
+
+### 9.1 被动观察
+
+```cpp
+void __stdcall OnKeyEvent(const Input::KeyEvent& event, void* userData) {
+    if (event.action == Input::KeyAction::Pressed &&
+        event.key == ImGuiKey_F8 && !event.repeat) {
+        // Observe only.
     }
-    return 0;
 }
 
-Event::GetEventManagerInstance()->RegisterWindowMessageHandleFunction(
-    &OnMyWindowMessage,
-    Event::EventManager::kWindowMessagePriorityDefault);
+uint32_t observerHandle = 0;
+Input::GetInputManagerInstance()->RegisterKeyEventCallback(
+    OnKeyEvent, nullptr, observerHandle);
 ```
 
-处理器按无符号 `uint32_t` 优先级升序执行，数值越小越早；相同优先级保持注册顺序。处理器设置 `handled=true` 后，后续处理器和原始窗口过程不再执行，其返回值成为 WndProc 结果。
+观察回调在游戏主线程、OIS 输入回调内同步执行，覆盖键盘、鼠标主键/侧键和垂直滚轮，但不携带鼠标坐标。回调是纯观察接口，不能改变本次输入是否继续传给游戏。需要坐标时：
 
-OverlayManager 和 InputManager 已注册自己的内置处理器。插件只处理自己的私有消息，不要重复翻译鼠标、键盘、IME 或光标消息；确需跨过内置输入层时，才使用 `kWindowMessagePriorityPreInput` 等锚点。窗口消息注册当前同样没有注销句柄，回调对象必须保持进程生命周期有效。
+- 用 `GetCrosshairScreenPosition(viewportX, viewportY)` 获取游戏十字光标在渲染/视口坐标中的位置；
+- 或由业务自行查询真实系统 cursor，并遵守当前窗口焦点与鼠标状态。
 
-## 11. 渲染窗口尺寸
+`KeyEvent` 中 `nativeOisKey` 是原始设备码；键盘为 OIS KeyCode，鼠标为按钮序号。`wheelDelta` 正数表示向上/远离用户，负数表示向下/靠近用户。鼠标按键使用与输入系统一致的 `ImGuiKey_MouseLeft/Right/Middle/X1/X2`。
 
-插件不得自行调用被 hook 的 `GetClientRect` 反查原始函数，也不得自行维护“渲染分辨率”和“真实窗口客户区”两套坐标。
-
-RExtCore 统一提供 `RenderWindowFrameCache`：
+### 9.2 输入捕获
 
 ```cpp
-RenderWindowHook::Win32Window::RenderWindowFrameCache g_windowCache;
+uint32_t capture = 0;
+input->AcquireGameInputCapture(Input::InputDeviceFlags::Keyboard, capture);
+// ... business lifetime ...
+input->ReleaseGameInputCapture(capture);
 
-void BeginPluginFrame() {
-    g_windowCache.ResetFrame();
-}
-
-RECT renderRect{};
-if (g_windowCache.GetRenderClientRect(&renderRect)) {
-    const int renderWidth = renderRect.right - renderRect.left;
-    const int renderHeight = renderRect.bottom - renderRect.top;
-    (void)renderWidth;
-    (void)renderHeight;
-}
-
-float scaleX = 1.0f;
-float scaleY = 1.0f;
-g_windowCache.GetRenderToClientScale(&scaleX, &scaleY);
+uint32_t keyCapture = 0;
+input->AcquireGameKeyInputCapture(ImGuiKey_F8, keyCapture);
+input->ReleaseGameInputCapture(keyCapture);
 ```
 
-语义：
+设备级捕获用于阻止指定 OIS 设备输入继续传给游戏；按键级捕获只屏蔽一个 `ImGuiKey`，不会自动改变鼠标可见性、裁剪或设备级状态。两类捕获句柄统一用 `ReleaseGameInputCapture()` 释放，不能混用未登记的句柄。
 
-- `GetRenderClientRect` 返回 Overlay/游戏逻辑使用的固定渲染分辨率；
-- `GetRenderToClientScale` 返回真实客户区与固定渲染分辨率之间的比例；
-- `GetGameHwnd` 返回当前游戏窗口句柄；
-- 同一帧内重复查询只使用该 `FrameCache` 第一次取得的 seqlock 快照；
-- 在一个明确的主循环/业务帧入口调用 `ResetFrame()`，不要每次查询都重置；
-- 一个 `RenderWindowFrameCache` 实例只能由一个线程使用；插件自有线程必须创建自己的实例；
-- 插件模块负责 `new` / `delete` 该实例，生命周期应覆盖使用它的线程；
-- 插件的 Overlay ImGui 鼠标交互由 RExtCore 完成坐标处理和输入抑制，不需要再次手工乘除坐标缩放。
+Runtime 查询包括：
 
-真实 ClientRect、Hook 原函数查询和状态发布均属于 RenderWindowHook 内部。插件只读取渲染快照，不直接发布状态。
+- `IsGameInputCaptured(devices)`；
+- `IsGameKeyInputCaptured(key)`；
+- `QueryRuntimeState(state)`；
+- `IsKeyDown(key)`。
 
-> 说明：`render_window_state.h` 文件头仍保留较早的 DRAFT 注释，但对应 `.cpp` 已加入当前 RExtCore 工程。发布 SDK 前应同步清理这条注释，并冻结该 ABI。
+不要用轮询代替事件，除非查询的是确需每帧采样的持续状态。`SendGameKeyEvent(key, pressed)` 会向游戏输入路径注入按键事件，仅用于明确的业务动作。
 
-## 12. 快捷键工具
+### 9.3 与 Overlay/Config 的关系
 
-快捷键统一使用 `ImGuiKeyChord`，字符串解析使用 RExtCore 导出工具，不要另写按键名称表。
+InputManager 负责 OIS 层观察、捕获、焦点/光标/裁剪和游戏输入放行；OverlayManager 负责 ImGui Win32 消息翻译与 UI 命中。二者通过公开查询接口协作，插件不要自行 hook `keyPressed/keyReleased` 来实现已存在的按键屏蔽能力，也不要假设 `IsUIInteractive()` 等价于“当前插件获得独占输入”。
+
+## 10. RenderWindow 与通用组件
+
+### 10.1 RenderWindowFrameCache
+
+```cpp
+RenderWindowHook::Win32Window::RenderWindowFrameCache cache;
+
+void OnFrame() {
+    cache.ResetFrame();
+
+    RECT renderRect{};
+    float sx = 1.0f;
+    float sy = 1.0f;
+    cache.GetRenderClientRect(&renderRect);
+    cache.GetRenderToClientScale(&sx, &sy);
+}
+```
+
+一个 cache 实例只绑定一个帧循环/线程，不能跨线程共享。`ResetFrame()` 在本帧第一次查询前调用；之后同一帧的查询复用一致快照。`renderWidth/renderHeight` 是渲染尺寸，`realClient` 是 RExtCore 被动观测的真实客户区，`renderToClientScale` 用于渲染坐标到客户区坐标换算。子插件不得自己发布或覆盖这些状态。
+
+### 10.2 GameControlButton
+
+`Overlay::Components::GameControlButton` 是游戏内十字光标按钮：
+
+- 普通状态通过 InputManager 鼠标事件触发点击，不轮询；
+- 位置使用渲染区域相对比例，分辨率或文字变化后会重新限制在屏幕内；
+- `configPreview=true` 时只允许用系统鼠标拖动，不会把点击当成业务动作；
+- 调用方每帧执行 `Draw(label, renderWidth, renderHeight, visible, configPreview)`，即使 `visible=false` 也应调用以清理待处理点击；
+- `Initialize()` 注册观察回调，`Shutdown()` 必须由插件停止流程调用。
+
+### 10.3 CrosshairContextMenu
+
+`CrosshairContextMenu` 用于把游戏十字光标命中的游戏对象转换为 ImGui 右键菜单：
+
+```cpp
+CrosshairContextMenu menu;
+menu.Initialize(u8"Example.Player", overlayDrawHandle);
+menu.UpdateHoverTarget(x, y, width, height,
+    rawValue, displayValue, crosshairX, crosshairY);
+menu.Draw(context);
+```
+
+`rawValue` 是业务使用的原始字符串副本；`displayValue` 只用于 ImGui 显示，可以在显示前过滤非法编码，但不得改变业务值。`RegisterItem()` 的 `Measure` 回调负责按当前 ImGui 上下文测量条目宽度，`Draw` 回调返回 `true` 表示执行了关闭菜单的动作。组件会在菜单打开时使用 Overlay Interactive 接管真实系统鼠标，并在外部点击或动作完成后关闭。
+
+## 11. I18n、快捷键和常用模块
+
+### 11.1 文本管理
+
+`Common/Utils/i18n.h` 提供 locale 枚举、UTF-8 文本选择、全局文本管理器和宏：
+
+```cpp
+struct Texts {
+    std::string title;
+};
+
+void LoadTexts(Texts& texts, Common::I18n::Locale locale) {
+    I18N_SET(texts.title, locale, u8"example.title",
+        I18N_T(Common::I18n::Locale::English, u8"Example"),
+        I18N_T(Common::I18n::Locale::ChineseSimplified, u8"示例"));
+}
+
+Common::I18n::TextManager<Texts> texts(LoadTexts);
+```
+
+文本 ID 是稳定的字符串 ID，locale 选择使用枚举/预生成文本对象，不在绘制路径中做字符串比较。插件应在收到 Overlay locale 变化时调用 `texts.SetLocale(...)`，然后直接读取 `texts.GetTexts()`。`GetCurrentLocaleTag()` 返回标准 `en` 或 `zh-CN`，子插件可以自行处理翻译，但不需要把 `i18n.h` 的 `TextManager` 类作为导出接口依赖。
+
+### 11.2 ImGuiKeyChord 快捷键
+
+快捷键字符串规则：
+
+- 修饰键：`Ctrl`、`Shift`、`Alt`、`Super`；
+- 主键使用 ImGui `GKeyNames` 的命名，例如 `F12`、`A`、`PageUp`、`Keypad0`；
+- 用 `+` 分割，不区分大小写、空格、下划线和连字符；
+- 只接受一个非修饰主键，不支持鼠标、Gamepad 或物理左右修饰键作为主键。
 
 ```cpp
 ImGuiKeyChord chord = ImGuiKey_None;
-if (!Overlay::ParseHotkeyString(u8"Ctrl+Shift+F12", chord)) {
-    return false;
-}
+Overlay::ParseHotkeyString(u8"Ctrl+Shift+F12", chord);
 
-char text[128]{};
-if (!Overlay::FormatHotkeyString(chord, text, sizeof(text))) {
-    return false;
-}
+char buffer[128]{};
+Overlay::FormatHotkeyString(chord, buffer, sizeof(buffer));
+
+ImGuiKey win32Key = Overlay::Win32KeyEventToImGuiKey(wParam, lParam);
+Overlay::Win32VirtualKey vk{};
+Overlay::ImGuiKeyToWin32VirtualKey(winKey, vk);
 ```
 
-可用的导出接口位于 `Overlay/overlay_hotkey.h`：
+这些函数是 header-only 辅助库，属于 SDK 的一部分。配置和事件内部唯一使用的键位表示是 `ImGuiKeyChord`，不要在业务中另建字符串键位系统。
 
-| 接口 | 用途 |
+## 12. 导出面与发布检查
+
+### 12.1 当前 SDK 导出面
+
+所有稳定跨 DLL 接口均通过 `REXT_API` 标记或头文件内辅助库提供。当前可公开使用的主要接口：
+
+| 模块 | 接口 |
 | --- | --- |
-| `ParseHotkeyString` | UTF-8 字符串 -> `ImGuiKeyChord` |
-| `FormatHotkeyString` | chord -> 稳定 UTF-8 字符串 |
-| `Win32KeyEventToImGuiKey` | Win32 键盘事件 -> `ImGuiKey` |
-| `Win32KeyEventToImGuiKeyChord` | Win32 键盘事件 -> 主键 + 通用修饰位 |
-| `MatchesHotkeyMessage` | 精确匹配 `WM_KEYDOWN` / `WM_SYSKEYDOWN`，忽略自动重复 |
-| `ImGuiKeyToWin32VirtualKey` | `ImGuiKey` -> VK + extended 标志 |
+| Overlay | `RegisterImGuiInitCallback`、`RegisterUIDrawCallback`、`UnregisterUIDrawCallback`、`SetUIDrawCallbackInteractive`、`RegisterConfigPage`、`UnregisterConfigPage`、`IsConfigPageExpanded`、`SetConfigWindowVisible`、`IsConfigWindowVisible`、`GetCurrentLocaleTag`、locale 回调、文本输入回调、`AddTextInputCharactersUTF16`、`PostDrawTask`、`PostOverlayMessage`、`IsUIInteractive`、`GetOverlayManagerInstance` |
+| Config | `GetConfigManagerInstance`、文件注册/注销、五种读取、五种写入、`Reload`、变更回调注册/注销 |
+| Event | 生命周期/切图/反初始化/UI 状态回调、LoadLib 回调、`PostMainThreadTask`、窗口消息处理器注册/注销、`GetEventManagerInstance` |
+| Input | `GetInputManagerInstance`、按键事件观察、设备/按键捕获、Runtime 查询、按键状态、十字光标位置、游戏按键注入 |
+| Hook | `GetChainHookManagerInstance`、Inline/IAT 注册/注销、事务、`QueryOriginalFunction`、`OriginalFunctionHandle` |
+| Hook 辅助 | `module_utils.h` 模块查询、`remote_function_type.h` 函数/槽类型、`remote_class_init.h` 远程类与 Hook 分组辅助、`stub_function_manager.h`、`virtual_function_utils.h` |
+| RenderWindow | `RenderWindowState`、`RenderWindowFrameCache` |
+| PluginSystem | `GetSubPluginConfigDirectory`、`GetSubPluginLogDirectory` |
+| Components | `GameControlButton`、`CrosshairContextMenu` |
+| Common | `i18n.h` 文本管理、`string_utils.h` 字符串分割与基础处理、`my_debug.h` 调试日志、ImGui `ImGuiKeyChord` 辅助库 |
 
-字符串格式遵循 ImGui 的 `GKeyNames` 命名，例如 `Ctrl+Alt+F5`、`Shift+PageUp`。键名匹配忽略大小写、空格、下划线和连字符；只允许一个非修饰主键。Alt 组合的捕获仍需经过 `WM_SYSKEYDOWN`，否则在 Win32 默认流程中可能收不到。
+`Init()`、`FlushPendingCallbacks()`、`Start()`、`Stop()`、`InstallWndProcBase()`、`RenderFrame()`、`OnPresentDX9()`、`OnSwapGL()` 等宿主驱动函数不由子插件调用。SDK 不提供 Ogre 插件入口、游戏 ABI 头、内部路径/Manifest 实现头或 Hook backend 头。
 
-## 13. 版本、兼容性与失败策略
+`Common/Debugger/my_debug.h` 是公开的单头文件日志入口。SDK 默认包含 `my_debug_simple_impl.h`，通过 Windows 调试器输出日志，不要求 plog 或其他第三方库。仓库内的宿主模块通过 `MY_DEBUG_USE_PLOG` 选用文件日志后端；`my_debug_plog_impl.h` 和 plog 均不进入 SDK。子插件应继续使用统一的 `DebugPrint`、`DumpStack`、`DumpHex` 等宏，不要自行引入 plog，也不要直接依赖 `remote_debug.h`。
 
-### 13.1 子插件只关心两种版本
+`Common/Utils/string_utils.h` 只依赖 C++ 标准库和必要的 Windows API，是 SDK 提供的通用字符串工具，`Split` 已合入该头文件。依赖 utfcpp 的 UTF-8 修复和缓冲区辅助函数位于仓库内部的 `string_utils_utf8.h`；该头文件和 `utf8_utilities.h` 不进入 SDK。RExtCore 公开头文件中的代码说明必须使用 `中文说明 + English description` 的双语形式，避免子插件开发者因注释语言不同而遗漏契约。
 
-| 字段 | 含义 | 谁校验 |
-| --- | --- | --- |
-| `version` | 产品 SemVer，用于展示、更新和子插件依赖 | 工具箱 |
-| `rextcoreAbi` | RExtCore 二进制接口编号 | 工具箱预检 + RExtCore 运行期精确比较 |
+### 12.2 每个子插件的发布清单
 
-不要从 DLL `VERSIONINFO` 推导兼容性，也不要在源码里另存一份版本号作为事实源。安装后的 Manifest 才是唯一来源。
+发布前逐项确认：
 
-子插件对游戏只记录 `originalInfo.rwr_game.exe.originalExeSha256`。RExtCore 加载时要求它与 Core Manifest 相同。子插件不计算、不保存修改后 EXE 指纹，也不处理 `.rsrc` 节区剔除规则。
+1. Manifest 的 `name`、目录名、DLL 文件名和 `plugins.yaml` 条目一致；
+2. `version`、`rextcoreCompatVersion` 为团队批准的版本，且 `version.rc` 与 Manifest 同步；
+3. `originalInfo.rwr_game.exe.originalExeSha256` 是当前官方原版 EXE 的 SHA-256；
+4. 导出 `RextPlugin_Start` 和 `RextPlugin_Stop`，没有 `dllStartPlugin/dllStopPlugin`；
+5. 所有 Hook 分组在 Stop 中逆序 `UninitHookGroup()`；
+6. 所有 Event/Config/Overlay/Input/窗口消息句柄在 Stop 中注销；
+7. 配置、日志、字体、模板和其他运行文件使用 `std::filesystem` 和 UTF-8；
+8. 不在插件中编译 ImGui 本体或 backend，不链接第二个 RExtCore 版本，且 `imconfig.h` 与其他 ImGui 头文件均与 SDK 原文件完全一致；
+9. 已用 SDK Release `/MT` Win32 `/utf-8` 工程完成编译、加载和停止测试；
+10. 使用 `remote_function_type.h` 或 `remote_class_init.h` 时，已确认 Release 构建启用 `/O2`、`/GL` 和 `/LTCG`；
+11. 发布包只包含 Manifest 声明的文件，哈希由发布流程生成，不手写或复用旧哈希；
+12. 已确认只通过 `my_debug.h` 使用日志，没有额外链接 plog 或依赖 `my_debug_plog_impl.h`；
+13. 已确认字符串分割使用 `string_utils.h`，没有依赖 SDK 不提供的 `string_split.h` 或 `string_utils_utf8.h`。
 
-### 13.2 当前兼容检查的过渡状态
+### 12.3 调试建议
 
-当前 `RExtCore/rext_core.cpp` 仍保留面向旧版本的 `HookTool::IsGameCompatible()` 检查。它不属于新的子插件协议，也不能代替目标加载器的以下检查：
-
-1. 当前修改后 EXE 的 `patchedSectionFingerprint`；
-2. 子插件 `rextcoreAbi` 精确相等；
-3. 子插件 `originalExeSha256` 与 Core Manifest 相等。
-
-在新加载器落地时，应由 RExtCore 集中完成这些检查。子插件不要复制游戏 Patch 检查逻辑；现有插件中的旧 `IsGameCompatible()` 调用应在迁移时清理。
-
-### 13.3 fail-fast
-
-目标运行期不尝试跳过坏插件或回滚加载顺序。Manifest 缺失、入口 DLL 加载失败、必需导出缺失、ABI 或原版 SHA 不匹配时，RExtCore 应记录明确错误并终止进程。插件自己的不可恢复初始化错误也应遵循同一原则，避免以半初始化状态继续运行。
-
-## 14. 接口速查
-
-| 头文件 | 入口 | 用途 |
-| --- | --- | --- |
-| `RExtCore/rext_core.h` | `REXT_API`、`GetEventManagerInstance` | 基础导出宏和事件管理器 |
-| `RExtCore/Overlay/overlay_manager.h` | `GetOverlayManagerInstance` | UI、Config 页、字体、IME 状态、语言和绘制命令 |
-| `RExtCore/Overlay/overlay_hotkey.h` | `ParseHotkeyString` 等 | 字符串与 ImGui/Win32 键位转换 |
-| `RExtCore/Config/config_manager.h` | `GetConfigManagerInstance` | 多 YAML 注册、读取、定点写回和变更通知 |
-| `RExtCore/Input/input_manager.h` | `GetInputManagerInstance` | OIS 键鼠观察、游戏输入 capture 和按键状态 |
-| `RExtCore/Event/event_hooks.h` | `GetEventManagerInstance` | 生命周期回调、主线程任务和 WndProc 链 |
-| `RExtCore/RenderWindowHook/Win32Window/render_window_state.h` | `RenderWindowFrameCache` | 渲染分辨率、真实客户区缩放和窗口句柄 |
-| `RExtCore/HookTool/module_utils.h` | `GetModuleFilePath` | 获取当前 DLL 或主程序的 UTF-8 文件路径 |
-| `RExtCore/HookTool/chain_hook_manager.h` | `GetChainHookManagerInstance` | Inline/IAT Hook 事务、注销和 original 句柄 |
-| `RExtCore/HookTool/remote_function_type.h` | `IHookSlot` / `HookSlot` / `IIatHookSlot` / `IatHookSlot` | Hook 槽和远程函数调用包装 |
-| `RExtCore/HookTool/remote_class_init.h` | `RemoteClassInitManager` / `ClassHookInitManager` | 可选的 RVA/符号/vtable 与 Hook 组初始化辅助 |
-| `Common/Utils/i18n.h` | `Common::I18n::TextManager` | 可选的源码级中英文文本表工具，不跨 DLL 暴露 ABI |
-
-OverlayManager 当前仍导出 `GetImGuiContext()` 作为兼容入口；新的绘制代码应优先通过回调参数取得 context。不要把它缓存给业务线程，也不要在任意时刻主动调用与 ImGui 帧相关的函数。若后续移除该接口，按回调方式编写的插件不需要调整。
-
-### 14.1 导出面清单
-
-| 模块 | 可调用接口 | 说明 |
-| --- | --- | --- |
-| Hook | `GetChainHookManagerInstance` | 获取 RExtCore 唯一 `ChainHookManager` |
-| Hook | `StartTransaction` / `EndTransaction` | 开始/结束 Hook 事务；必须配对，最外层结束才提交 |
-| Hook | `RegisterInlineSlot` / `UnregisterInlineSlot` | 注册/注销 Inline Hook 槽 |
-| Hook | `RegisterIatSlot` / `UnregisterIatSlot` | 注册/注销 IAT Hook 槽，自动解析导入槽 |
-| Hook | `QueryOriginalFunction` | 返回 `OriginalFunctionHandle`；通过其 `Get` / `IsHooked` 安全查询当前 original |
-| Overlay | `GetImGuiContext` | 兼容接口，不推荐新代码使用 |
-| Overlay | `RegisterImGuiInitCallback` | 首次 `NewFrame` 前初始化字体/样式 |
-| Overlay | `RegisterUIDrawCallback` / `UnregisterUIDrawCallback` | 普通 UI 注册与注销 |
-| Overlay | `SetUIDrawCallbackInteractive` | 动态切换某个 UI 是否接收键鼠 |
-| Overlay | `RegisterConfigPage` / `UnregisterConfigPage` | Config 页注册与注销 |
-| Overlay | `RegisterOverlayTextInputCallback` / `UnregisterOverlayTextInputCallback` | Overlay 文本输入接管状态 |
-| Overlay | `AddTextInputCharactersUTF16` | TSF/TextStore 最终文本提交 |
-| Overlay | `SetImGuiIniPath` | 宿主配置 ini 路径；插件不得改 |
-| Overlay | `SetConfigWindowVisible` / `IsConfigWindowVisible` | 插件主动打开或查询配置窗口 |
-| Overlay | `GetCurrentLocaleTag` | 查询 Overlay 推荐语言 |
-| Overlay | `RegisterLocaleChangedCallback` / `UnregisterLocaleChangedCallback` | 订阅语言变化 |
-| Overlay | `PostDrawTask` | 任意线程向下一帧 Overlay 投递一次性控制任务 |
-| Overlay | `IsUIInteractive` | 查询全局 Overlay 交互状态 |
-| Config | `RegisterConfigFile` / `UnregisterConfigFile` | 注册或释放独立 YAML |
-| Config | `ReadString` / `ReadStringList` / `ReadInt` / `ReadBool` / `ReadFloat` | 带默认值的读取 |
-| Config | `WriteString` / `WriteStringList` / `WriteInt` / `WriteFloat` / `WriteBool` | 定点写回 |
-| Config | `Reload` | 从磁盘重读并广播整文件变化 |
-| Config | `RegisterConfigChangedCallback` / `UnregisterConfigChangedCallback` | 主线程变更通知 |
-| Input | `RegisterKeyEventCallback` / `UnregisterKeyEventCallback` | 只读按键观察 |
-| Input | `AcquireGameInputCapture` / `ReleaseGameInputCapture` | 临时阻止 OIS 游戏输入 |
-| Input | `IsGameInputCaptured` / `QueryRuntimeState` / `IsKeyDown` | 查询 capture、焦点和按键状态 |
-| Input | `SendGameKeyEvent` | 仅游戏主线程的受控按键注入 |
-| Event | `RegisterLoopCallback` / `RegisterStartLoopCallback` / `RegisterEndLoopCallback` | 主循环生命周期 |
-| Event | `RegisterStartSwitchMapCallback` / `RegisterEndSwitchMapCallback` | 切换地图生命周期 |
-| Event | `RegisterStartGameDeinitCallback` / `RegisterEndGameDeinitCallback` | 游戏反初始化生命周期 |
-| Event | `RegisterLoadLibCallback` | 观察动态库加载 |
-| Event | `PostMainThreadTask` | 任意线程向游戏主线程投递一次性任务 |
-| Event | `RegisterWindowMessageHandleFunction` | 注册 WndProc 处理器；当前无注销句柄 |
-| Event | `InstallWndProcBase` | 宿主安装窗口过程；插件不得调用 |
-
-`IHookSlot`、`HookSlot`、`IIatHookSlot`、`IatHookSlot` 和 `OriginalFunctionHandle` 的查询方法由 `remote_function_type.h` / `chain_hook_manager.h` 以头文件方式提供，不作为独立 DLL 导出符号。插件仍需使用与 RExtCore 完全一致的 SDK 和编译器 ABI；`RemoteClassInitManager`、`ClassHookInitManager` 同样是可选的头文件级辅助层，最终通过导出的 `GetChainHookManagerInstance` 注册 Hook。
-
-Overlay 的 `Start`、`Stop`、`FlushRegistrationQueue`、`FlushDrawTaskQueue`、`RenderFrame`、`OnPresentDX9`、`OnSwapGL`、DX9 reset 入口和窗口消息处理器都属于 RExtCore 内部生命周期，不是插件 API。ConfigManager 的 `Init`、`FlushPendingCallbacks` 以及 EventManager 的 `Flush*` / `Run*` 也由宿主驱动，插件不应抢占这些调用点。
-
-### 14.2 线程约定
-
-| 操作 | 执行线程 / 生效时机 |
-| --- | --- |
-| Overlay 绘制、Config 页、ImGui 初始化回调 | 游戏主线程渲染帧 |
-| Overlay / Input 注册与注销 | 任意线程提交，游戏主线程下一帧冲刷 |
-| Config 变更回调、语言变更回调 | 游戏主线程 |
-| EventManager 生命周期回调 | 对应游戏事件所在主线程 |
-| `PostMainThreadTask` / `PostDrawTask` | 任意线程投递，之后在游戏主线程执行 |
-| KeyEventObserver | 游戏主线程的 OIS 回调内同步执行 |
-| `SendGameKeyEvent`、`AddTextInputCharactersUTF16` | 只允许游戏主线程 |
-| `RenderWindowFrameCache` | 一实例一线程，无内部锁 |
-| `ChainHookManager` 注册/注销和 RemoteClass 初始化 | 建议在插件 Start/主线程完成；Hook 回调线程跟随原函数调用线程 |
-
-## 15. 发布前检查清单
-
-- [ ] 只发布 Win32 Release、MSVC v143、C++17、`/MT` 二进制；
-- [ ] 使用与 RExtCore 完全一致的 ImGui 头文件、`imconfig.h` 和 RExtCore SDK；
-- [ ] 链接 `RExtCore.lib`，没有编译额外的 ImGui 或 backend 源码；
-- [ ] `RextPlugin_Start` / `RextPlugin_Stop` 已导出；过渡期同时验证 `dllStartPlugin` / `dllStopPlugin`；
-- [ ] Start/Stop 幂等，Stop 按逆序注销所有 handle；
-- [ ] 没有在 `DllMain` 中执行重初始化和线程创建；
-- [ ] 普通 UI 默认非 Interactive，只有确实需要操作时才切换为 Interactive；
-- [ ] 字体只在 `RegisterImGuiInitCallback` 中注册，未自行 Build atlas；
-- [ ] 配置页没有外层 `Begin` / `End`，所有 Push 均有对应 Pop；
-- [ ] 每个新增配置项都有缺省值，写回失败有日志且不破坏原文件；
-- [ ] 不自行 hook OIS、WndProc、Present、SwapBuffers 或 `GetClientRect`；
-- [ ] 所有 Hook 都通过 `ChainHookManager` 注册，槽对象生命周期覆盖直到成功注销或进程退出；
-- [ ] `StartTransaction` / `EndTransaction` 严格配对，失败注册已回滚；
-- [ ] Hook 内正常使用 `CallTrampoline`，没有把链中断在 `CallOriginal`；
-- [ ] Hook 签名、调用约定和 `ForceOverride` 与目标物理 ABI 一致；
-- [ ] RemoteClass RVA/vtable 已在当前游戏构建上验证，`InitModuleClass` 先于 `InitHookGroup`；
-- [ ] 多线程数据都有明确所有权，没有让 ImGui context 跨线程使用；
-- [ ] `manifest.yaml` 的 `name` 与安装目录一致，`entryDll` 位于 `payload/plugin/`；
-- [ ] payload 文件全部列入 `files`，SHA-256 为 64 位小写十六进制；
-- [ ] 子插件 Manifest 不包含 `patchInfo` 或修改后游戏 EXE 指纹；
-- [ ] 已测试 Overlay 打开/关闭、输入法、鼠标捕获、语言切换、配置持久化和退出清理。
-
-## 16. 当前尚未落地的能力
-
-以下事项完成前，不应把本文的目标协议视为可发布状态：
-
-1. 读取 `RExtPlugins/plugins.yaml` 并按 `enabled` 顺序加载子插件；
-2. 读取并校验 `RExtPlugins/SubPlugins/<name>/manifest.yaml`；
-3. 计算并比对修改后 EXE 的 `patchedSectionFingerprint`；
-4. 调用 `RextPlugin_Start` / `RextPlugin_Stop` 并处理缺失导出；
-5. 提供正式的、不再直接依赖仓库源码树结构的子插件 SDK；
-6. 为 EventManager 生命周期回调和窗口消息处理器提供可注销句柄，或明确永久禁止热卸载；
-7. 冻结 `render_window_state.h` 的发布 ABI 并清理 DRAFT 状态说明。
-
-在这些能力落地前，现有插件仍应以当前 Ogre 加载链和相关 `dllStartPlugin` / `dllStopPlugin` 入口完成实际联调。
-
-## 17. 相关源码
-
-- `vs_project/RExtCore/Overlay/overlay_manager.h`
-- `vs_project/RExtCore/Overlay/overlay_hotkey.h`
-- `vs_project/RExtCore/Config/config_manager.h`
-- `vs_project/RExtCore/Input/input_manager.h`
-- `vs_project/RExtCore/Event/event_hooks.h`
-- `vs_project/RExtCore/HookTool/chain_hook_manager.h`
-- `vs_project/RExtCore/HookTool/remote_function_type.h`
-- `vs_project/RExtCore/HookTool/remote_class_init.h`
-- `vs_project/RExtCore/RenderWindowHook/Win32Window/render_window_state.h`
-- `vs_project/RExtCore/rext_core.cpp`
-- `vs_project/IMExt/main.cpp`
-- `vs_project/EnhancedUX/main.cpp`
-- `vs_project/EnhancedUX/BattleWatch/battle_watch.cpp`
-- `vs_project/UTF8Ext/headers/utf8_extension.h`
-- `vs_project/UTF8Ext/headers/crt_file_stream_hook.h`
-
-
+- 优先检查 `RExtPlugins/Logs/<PluginId>/` 下的滚动日志；
+- Hook 失败先确认 `RemoteClassInitManager::InitModuleClass()` 和 `InitHookGroup()` 的返回；
+- Overlay 不显示时先区分“注册被队列拒绝”“DrawCallback 未执行”和“没有帧工作”；
+- 输入异常时分别检查 InputManager 的设备/按键捕获状态、Overlay 的 `IsUIInteractive()`、窗口消息 `handled` 以及插件自己的 WndProc 优先级；
+- Config 回调没有执行时检查 RExtCore 主循环是否仍在冲刷、句柄是否已注销；
+- 发布前检查 SDK 内的 `SDK_DEPENDENCIES.md` 或 `SDK_DEPENDENCIES.zh-CN.md`，确认插件没有引入 SDK 未支持的第三方依赖。
 
 

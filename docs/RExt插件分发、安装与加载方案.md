@@ -878,6 +878,10 @@ RExtCore 先读取 Manifest，再按 `entryDll`执行 `LoadLibraryExW`，随后�
 
 - 固定 `RextPlugin_Start` / `RextPlugin_Stop`导出，不提供 Descriptor；
 - 提供当前 `rextcoreCompatVersion`；
+- 只发布显式白名单中的公共头，不复制完整源码树；
+- 随包发布匹配的 `RExtCore.lib`、`RExtCore.dll`、Core `manifest.yaml` 和开发文档；
+- 公共头 include 闭包不得进入内部路径、Hook backend 或未批准第三方库；
+- 当前唯一必须附带的第三方依赖为 Dear ImGui；新增第三方依赖必须先审查公共头边界；
 - 约定配置缺失字段必须由插件自行兜底；
 - 提供 Manifest 生成和校验工具；
 - 约定 loader 配置只由工具箱生成。
