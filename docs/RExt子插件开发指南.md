@@ -187,11 +187,22 @@ extern "C" __declspec(dllexport) void RextPlugin_Stop(void);
 - 不导出 `dllStartPlugin` / `dllStopPlugin`；
 - 不导出 `RextPlugin_GetDescriptorV1`；RExtCore 直接读取已安装的 `manifest.yaml`；
 - 不直接写 `ogre_init.cfg` 或 `plugins.yaml`；
-- `RextPlugin_Start` 完成配置注册、日志初始化、Hook 分组安装、Overlay 注册等；
-- `RextPlugin_Stop` 必须按初始化逆序释放所有回调、窗口消息处理器、Config 注册、Overlay 页面、Hook 分组和业务对象；
+- `RextPlugin_Start` 完成配置注册、日志初始化、普通 Hook 分组安装、Overlay 注册，并注册后续 Ogre 动态库加载/卸载事件；
+- `RextPlugin_Stop` 必须按初始化逆序释放所有回调、窗口消息处理器、Config 注册、Overlay 页面、仍由插件自身持有的 Hook 分组和业务对象；
+- 针对 `RenderSystem_Direct3D9`、`RenderSystem_GL` 等 Ogre 动态插件目标的 Hook，必须在 `RegisterLoadLibCallback()` / `RegisterUnloadLibCallback()` 的对应边界安装和拆除。不能把拆除工作推迟到 `RextPlugin_Stop`，因为对应插件 DLL 可能在该函数执行前就已经卸载；
 - 不要以 `EndLoop`、`StartGameDeinit` 或 `EndGameDeinit` 代替 `RextPlugin_Stop`。这些事件仍可能早于最终插件停止。
 
 当前 `SubPluginLoader` 在停止时逆序调用 `RextPlugin_Stop`，但模块映射会保留到进程结束；这不能作为省略业务清理的理由。插件仍必须保证停止后不再被任何已注册回调引用。
+
+Ogre 渲染插件 Hook 的生命周期边界如下：
+
+| 边界 | 目标模块状态 | 插件应执行的动作 |
+| --- | --- | --- |
+| `RegisterLoadLibCallback()` 回调 | 目标 DLL 已成功加载，插件可能尚未完成初始化 | 为匹配的 DX9/OpenGL 插件安装独立 Hook 分组 |
+| `RegisterUnloadLibCallback()` 回调 | 目标 DLL 仍然映射，紧接着 Ogre 才会实际卸载 | 在插件卸载前拆除所有指向该 DLL 的 Hook 分组 |
+| `RextPlugin_Stop()` | 目标 Ogre 插件可能已经卸载 | 只注销 load/unload 事件订阅并清理仍有效的普通插件资源，不再触碰已卸载模块的 Hook |
+
+因此，子插件必须在 `RextPlugin_Start()` 中尽早注册 load/unload 回调；RExtCore 会在各子插件启动后冲刷注册队列，使回调能够在后续 Ogre 渲染插件加载前生效。详细示例见 [8.2 Ogre 渲染插件 Hook 的加载/卸载边界](#82-ogre-渲染插件-hook-的加载卸载边界)。
 
 ### 4.2 配置与日志目录
 
@@ -382,12 +393,13 @@ bool StartHooks() {
 }
 
 void StopHooks() {
+    // 仅用于在 RextPlugin_Start 中直接安装的普通 Hook 组。
     HookTool::ClassHookInitManager::Instance()
         .UninitHookGroup(kHookGroup);
 }
 ```
 
-每个业务分组使用唯一名称。`RextPlugin_Stop` 必须按启动逆序对每个组调用 `UninitHookGroup()`，并检查返回值。未初始化的组视为成功；安装失败时框架会尝试回滚该组已经登记的槽。不得在 Hook 仍安装时析构静态 `HookSlot` 或卸载所属 DLL。
+每个业务分组使用唯一名称。普通 Hook 组由 `RextPlugin_Stop` 按启动逆序调用 `UninitHookGroup()`，并检查返回值；DX9/OpenGL 等 Ogre 渲染插件 Hook 组必须在其 unload 回调中、目标 DLL 实际卸载前拆除，不能等待 `RextPlugin_Stop`。未初始化的组视为成功；安装失败时框架会尝试回滚该组已经登记的槽。不得在 Hook 仍安装时析构静态 `HookSlot` 或卸载所属 DLL。
 
 ### 5.5 直接使用 ChainHookManager
 
@@ -620,6 +632,7 @@ config->UnregisterConfigChangedCallback(callbackHandle);
 | StartGameDeinit / EndGameDeinit | 游戏业务反初始化边界 |
 | MapView / ChatLogView / InventoryView | 游戏 UI 状态变化 |
 | MenuSystem | 游戏菜单系统状态变化 |
+| LoadLib / UnloadLib | Ogre 动态库加载成功后、实际卸载前 |
 
 UI 状态使用 `GameOverlayStatus`：
 
@@ -648,7 +661,125 @@ Event::GetEventManagerInstance()->RegisterMenuSystemStatusChangedCallback(
 
 回调注册和注销通过队列提交，在游戏主线程执行。停止插件时必须注销所有句柄。不要等待 `EndLoop` 去代替 `RextPlugin_Stop`，也不要在回调中执行长时间阻塞操作。
 
-### 8.2 主线程任务与窗口消息
+### 8.2 Ogre 渲染插件 Hook 的加载/卸载边界
+
+`LoadLibCallback` 的签名为：
+
+```cpp
+using LoadLibCallback = std::function<void(const std::string&)>;
+```
+
+加载事件在 `Ogre::DynLibManager::load()` 成功返回后触发；卸载事件在 `Ogre::DynLibManager::unload()` 实际卸载模块之前触发。因此，对于 DX9/OpenGL 等由 Ogre 动态加载的渲染插件，正确顺序是：
+
+```text
+RextPlugin_Start
+  -> RegisterLoadLibCallback / RegisterUnloadLibCallback
+Ogre DynLibManager::load("RenderSystem_Direct3D9" 或 "RenderSystem_GL")
+  -> LoadLib 回调
+  -> InitModuleClass + InitHookGroup
+...
+Ogre DynLibManager::unload(...)
+  -> UnloadLib 回调
+  -> UninitHookGroup
+  -> Ogre 实际卸载目标 DLL
+...
+RextPlugin_Stop
+  -> 注销 LoadLib / UnloadLib 回调
+  -> 清理仍有效的普通资源
+```
+
+不得在 `RextPlugin_Start()` 中直接安装依赖 `RenderSystem_*` 的 Hook，因为此时目标插件未必已经加载；也不得在 `RextPlugin_Stop()` 中才执行 `UninitHookGroup()`，因为目标 DLL 可能已经卸载，Hook 后端将无法安全恢复原始指令或解析模块地址。
+
+推荐为每种渲染后端使用独立 Hook 组和状态，例如：
+
+```cpp
+namespace {
+    constexpr const char* kDx9HookGroup = u8"Example_RenderSystemDx9";
+    constexpr const char* kGlHookGroup = u8"Example_RenderSystemGl";
+
+    Event::EventManager::CallbackHandle g_loadLibHandle = 0;
+    Event::EventManager::CallbackHandle g_unloadLibHandle = 0;
+    bool g_dx9HooksInitialized = false;
+    bool g_glHooksInitialized = false;
+
+    bool InitDx9Hooks() {
+        auto& remote = HookTool::RemoteClassInitManager::Instance();
+        if (!remote.InitModuleClass(u8"OgreMain.dll")) {
+            return false;
+        }
+        if (!remote.InitModuleClass(u8"RenderSystem_Direct3D9.dll")) {
+            return false;
+        }
+        if (!HookTool::ClassHookInitManager::Instance()
+                 .InitHookGroup(kDx9HookGroup)) {
+            return false;
+        }
+        g_dx9HooksInitialized = true;
+        return true;
+    }
+
+    void OnLoadLib(const std::string& libName) {
+        if (libName == u8"RenderSystem_Direct3D9" && !g_dx9HooksInitialized) {
+            InitDx9Hooks();
+        } else if (libName == u8"RenderSystem_GL" && !g_glHooksInitialized) {
+            // Same pattern, using kGlHookGroup and RenderSystem_GL.dll.
+        }
+    }
+
+    void OnUnloadLib(const std::string& libName) {
+        auto& hookGroups = HookTool::ClassHookInitManager::Instance();
+        if (libName == u8"RenderSystem_Direct3D9" && g_dx9HooksInitialized) {
+            g_dx9HooksInitialized = false;
+            if (!hookGroups.UninitHookGroup(kDx9HookGroup)) {
+                DebugPrint(u8"Failed to uninit DX9 hooks before plugin unload");
+            }
+        } else if (libName == u8"RenderSystem_GL" && g_glHooksInitialized) {
+            g_glHooksInitialized = false;
+            if (!hookGroups.UninitHookGroup(kGlHookGroup)) {
+                DebugPrint(u8"Failed to uninit OpenGL hooks before plugin unload");
+            }
+        }
+    }
+}
+
+bool RegisterRenderPluginEvents() {
+    Event::EventManager* events = Event::GetEventManagerInstance();
+    if (!events->RegisterLoadLibCallback(OnLoadLib, g_loadLibHandle)) {
+        return false;
+    }
+    if (!events->RegisterUnloadLibCallback(OnUnloadLib, g_unloadLibHandle)) {
+        events->UnregisterLoadLibCallback(g_loadLibHandle);
+        g_loadLibHandle = 0;
+        return false;
+    }
+    return true;
+}
+
+void UnregisterRenderPluginEvents() {
+    Event::EventManager* events = Event::GetEventManagerInstance();
+    if (g_unloadLibHandle != 0) {
+        events->UnregisterUnloadLibCallback(g_unloadLibHandle);
+        g_unloadLibHandle = 0;
+    }
+    if (g_loadLibHandle != 0) {
+        events->UnregisterLoadLibCallback(g_loadLibHandle);
+        g_loadLibHandle = 0;
+    }
+}
+```
+
+上述 `libName` 使用当前 RExtCore/Ogre 回调传入的插件名形式；不要无条件假定它包含 `.dll` 扩展名。需要兼容路径或扩展名差异时，可使用 `std::filesystem::path` 提取文件名主干，但必须保持 load 与 unload 使用同一套匹配规则。
+
+其他约束：
+
+- 每个渲染后端使用独立 Hook 组，避免 DX9 与 OpenGL 共用组名或在未加载的后端上执行卸载；
+- load 回调中的初始化失败必须回滚已经完成的部分，并保持对应初始化状态为 `false`；
+- unload 回调中必须在 Ogre 真正卸载 DLL 前完成 `UninitHookGroup()`，并检查返回值；
+- 不要在 unload 回调中注销 load/unload 事件自身，否则后续重新加载其他 Ogre 插件时无法再次收到通知；
+- load/unload 回调运行在 Ogre 动态库管理调用栈中，应保持短小，不得阻塞、等待游戏线程或主动卸载目标模块；
+- `RextPlugin_Stop()` 即使晚于目标 DLL 卸载，也必须注销 load/unload 回调句柄，防止残留回调指向正在停止的插件。
+
+### 8.3 主线程任务与窗口消息
 
 ```cpp
 Event::GetEventManagerInstance()->PostMainThreadTask([]() {
@@ -824,7 +955,7 @@ Overlay::ImGuiKeyToWin32VirtualKey(winKey, vk);
 | --- | --- |
 | Overlay | `RegisterImGuiInitCallback`、`RegisterUIDrawCallback`、`UnregisterUIDrawCallback`、`SetUIDrawCallbackInteractive`、`RegisterConfigPage`、`UnregisterConfigPage`、`IsConfigPageExpanded`、`SetConfigWindowVisible`、`IsConfigWindowVisible`、`GetCurrentLocaleTag`、locale 回调、文本输入回调、`AddTextInputCharactersUTF16`、`PostDrawTask`、`PostOverlayMessage`、`IsUIInteractive`、`GetOverlayManagerInstance` |
 | Config | `GetConfigManagerInstance`、文件注册/注销、五种读取、五种写入、`Reload`、变更回调注册/注销 |
-| Event | 生命周期/切图/反初始化/UI 状态回调、LoadLib 回调、`PostMainThreadTask`、窗口消息处理器注册/注销、`GetEventManagerInstance` |
+| Event | 生命周期/切图/反初始化/UI 状态回调、`RegisterLoadLibCallback` / `UnregisterLoadLibCallback`、`RegisterUnloadLibCallback` / `UnregisterUnloadLibCallback`、`PostMainThreadTask`、窗口消息处理器注册/注销、`GetEventManagerInstance` |
 | Input | `GetInputManagerInstance`、按键事件观察、设备/按键捕获、Runtime 查询、按键状态、十字光标位置、游戏按键注入 |
 | Hook | `GetChainHookManagerInstance`、Inline/IAT 注册/注销、事务、`QueryOriginalFunction`、`OriginalFunctionHandle` |
 | Hook 辅助 | `module_utils.h` 模块查询、`remote_function_type.h` 函数/槽类型、`remote_class_init.h` 远程类与 Hook 分组辅助、`stub_function_manager.h`、`virtual_function_utils.h` |
@@ -847,7 +978,7 @@ Overlay::ImGuiKeyToWin32VirtualKey(winKey, vk);
 2. `version`、`rextcoreCompatVersion` 为团队批准的版本，且 `version.rc` 与 Manifest 同步；
 3. `originalInfo.rwr_game.exe.originalExeSha256` 是当前官方原版 EXE 的 SHA-256；
 4. 导出 `RextPlugin_Start` 和 `RextPlugin_Stop`，没有 `dllStartPlugin/dllStopPlugin`；
-5. 所有 Hook 分组在 Stop 中逆序 `UninitHookGroup()`；
+5. 普通 Hook 分组在 Stop 中逆序 `UninitHookGroup()`；DX9/OpenGL 等 Ogre 渲染插件 Hook 已在对应 unload 回调、目标 DLL 实际卸载前拆除；
 6. 所有 Event/Config/Overlay/Input/窗口消息句柄在 Stop 中注销；
 7. 配置、日志、字体、模板和其他运行文件使用 `std::filesystem` 和 UTF-8；
 8. 不在插件中编译 ImGui 本体或 backend，不链接第二个 RExtCore 版本，且 `imconfig.h` 与其他 ImGui 头文件均与 SDK 原文件完全一致；
