@@ -1,6 +1,6 @@
 # RExtCore 子插件开发与接口指南
 
-> 适用版本：RExtCore `1.2.2`，插件协议 `schemaVersion: 1`，兼容版本口径 v0.7  
+> 适用版本：RExtCore `1.2.2`，插件协议 `schemaVersion: 1`，兼容版本口径 v0.8
 > 适用对象：开发、联调、发布 RExtCore 子插件的开发者  
 > 配套文档：RExt插件分发、安装与加载方案.md
 

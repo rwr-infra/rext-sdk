@@ -1,4 +1,4 @@
-# RExt 插件分发、安装与加载方案 v0.7
+# RExt 插件分发、安装与加载方案 v0.8
 
 > 状态：评审草案  
 > 范围：Workshop、`.rextpkg`、工具箱安装、Manifest、EXE 补丁和 RExtCore 子插件加载  
@@ -200,7 +200,7 @@ enabled:
 - 重复 key 必须拒绝。
 - 产品版本、RExtCore 兼容版本和版本范围必须加引号，例如 `version: "1.2.0"`、`rextcoreCompatVersion: "1.0.0"`。
 - `rextcoreCompatVersion`必须严格为 `X.Y.Z`，三个部分都只能是无符号 32 位范围内的非负十进制整数，不允许前导零、预发布后缀、构建元数据、`v`前缀、缺段或额外段。
-- v0.7 直接以 `rextcoreCompatVersion` 替代旧的整数 `rextcoreAbi`，不提供旧 Manifest 字段迁移；缺少新字段的 Manifest 必须拒绝。
+- v0.8 直接以 `rextcoreCompatVersion` 替代旧的整数 `rextcoreAbi`，不提供旧 Manifest 字段迁移；缺少新字段的 Manifest 必须拒绝。
 - SHA-256 值统一写成 64 位小写十六进制字符串；运行时转换为 32 字节比较。
 - `schemaVersion`固定为 `1`。
 
@@ -214,9 +214,36 @@ version: "1.0.0"           # 严格 SemVer 2.0.0
 rextcoreCompatVersion: "1.0.0"  # 编译所依赖的 RExtCore 兼容基线
 entryDll: RExtCore.dll     # 唯一引导 DLL
 preview: preview.png       # 可选
+description: "插件简介"     # 可选；字符串或 locale 映射
 ```
 
 `entryDll`必须位于 `payload/plugin/`根层，安装后必须位于插件自己的代码目录中。
+
+#### description 字段
+
+`description`是选填字段，用于向用户提供主插件或子插件的简介。它只作为展示元数据，不参与 `name`、产品版本、`rextcoreCompatVersion`、依赖、冲突或加载顺序判断。新增该选填字段不改变 `schemaVersion: 1`。
+
+解析器必须同时支持以下两种写法：
+
+```yaml
+# 模式一：单一字符串。
+description: "用于在游戏聊天框中提供输入法支持。"
+```
+
+```yaml
+# 模式二：按 BCP 47 locale 提供多语言简介。
+description:
+  zh-CN: "用于在游戏聊天框中提供输入法支持。"
+  en: "Provides input method support for the in-game chat box."
+```
+
+多语言模式规则：
+
+- key 必须是合法的 BCP 47 locale 字符串，例如 `zh-CN`、`en`、`zh-Hans-CN`；比较时不区分大小写。
+- value 必须是非空字符串，不支持嵌套对象、数组、数字或布尔值。
+- 工具箱使用当前 Windows 用户 UI 语言的 BCP 47 标签进行匹配。先尝试完整标签，再按 `zh-Hans-CN -> zh-Hans -> zh` 的顺序逐级匹配父级标签；仍无匹配时，使用 YAML 映射中第一个声明的简介。
+- 映射顺序具有业务含义，解析器必须保留 YAML 声明顺序，不能按 key 排序后选择默认项。
+- `description`缺失、显式写为 `null` 或空字符串时视为没有简介，不作为 Manifest 校验失败条件；多语言映射不能为空，且不能存在仅大小写不同的重复 locale。
 
 ### 6.3 RExtCore Manifest
 
@@ -228,6 +255,9 @@ version: "1.0.0"
 rextcoreCompatVersion: "1.0.0"
 entryDll: RExtCore.dll
 preview: preview.png
+description:
+  zh-CN: "RExt 插件体系的核心模块，负责游戏环境校验、公共接口和子插件加载。"
+  en: "Core module for the RExt plugin ecosystem, providing game validation, shared interfaces, and sub-plugin loading."
 
 # 这里只描述原版游戏。
 originalInfo:
@@ -267,6 +297,7 @@ version: "1.3.0"
 rextcoreCompatVersion: "1.0.0"
 entryDll: EnhancedUX.dll
 preview: preview.png
+description: "为游戏提供增强界面和实用工具。"
 
 # 子插件唯一可靠的原版游戏信息是完整 EXE SHA-256。
 originalInfo:
@@ -841,6 +872,7 @@ RExtCore 先读取 Manifest，再按 `entryDll`执行 `LoadLibraryExW`，随后�
 17. 子插件不提供 `RextPlugin_GetDescriptorV1`，只要求 `RextPlugin_Start`和 `RextPlugin_Stop`。
 18. 工具箱可选提供子插件 `.rextpkg`打包功能，不负责 RExtCore 打包。
 19. 工具箱保存原生配置模板基线和用户配置备份，不自动迁移缺失字段。
+20. Manifest 新增选填 `description`，支持单字符串或 BCP 47 locale 映射；映射无匹配时使用第一个声明项。
 
 ## 14. 实施顺序
 
