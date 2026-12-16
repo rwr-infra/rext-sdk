@@ -1,8 +1,8 @@
 # RExtCore 子插件开发与接口指南
 
-> 适用版本：RExtCore `1.2.2`，插件协议 `schemaVersion: 1`，兼容版本口径 v0.8
+> 适用版本：RExtCore 产品版本 `2.1.0`，兼容基线 `rextcoreCompatVersion: 1.1.0`，插件协议 `schemaVersion: 1`  
 > 适用对象：开发、联调、发布 RExtCore 子插件的开发者  
-> 配套文档：RExt插件分发、安装与加载方案.md
+> 配套文档：[插件分发、安装与加载方案](RExt插件分发、安装与加载方案.md)
 
 本文只描述当前 SDK 中真实导出、可由子插件使用的接口。`manifest.yaml` 是运行期版本、依赖和文件信息的唯一事实源；`version.rc` 只是 Windows 二进制元数据，不参与兼容判断。
 
@@ -55,7 +55,7 @@ RExtCore SDK 只提供子插件开发和运行所需的稳定接口：
 SDK 目录必须作为同一套发布产物整体使用，其中的 DLL、LIB、头文件、Manifest 和文档来自同一次构建：
 
 ```text
-rext-sdk-1.2.2/
+rext-sdk-2.1.0/
   include/
     RExtCore/...
     Common/...
@@ -160,6 +160,8 @@ ImGui 实现只由 RExtCore.dll 提供。子插件自行编译 ImGui 会产生�
 3. Minor/Patch 按数值比较，不按字符串排序。
 
 新增导出通常提升 Minor；删除导出、修改签名、破坏共享结构布局或既有函数契约时提升 Major。纯内部修复且没有可观察契约变化时不必提升兼容版本。子插件记录“当前 SDK 的兼容基线”即可，不存在 `minimumRextcoreExportLevel` 或逐函数接口级别。
+
+当前 SDK 对应 RExtCore 产品版本 `2.1.0`、兼容基线 `1.1.0`。使用该 SDK 新建的插件默认声明 `rextcoreCompatVersion: "1.1.0"`；如果经过验证只依赖更早的兼容接口，也可以按实际最低能力要求声明旧基线。
 
 ### 3.2 游戏兼容信息
 
@@ -466,7 +468,7 @@ Overlay::GetOverlayManagerInstance()->RegisterImGuiInitCallback(
 
 回调在 backend 初始化后、当前 context 第一次 `NewFrame()` 前执行一次。只在这里增加字体、合并字体或设置基础样式；不要 Begin/End 窗口，也不要把 context 保存到全局供其他线程使用。当前接口没有单独的注销函数，因此 `userData` 必须活到回调执行完成，插件应在 `RextPlugin_Stop` 前仍保证其有效。
 
-### 6.3 普通 UI 绘制
+### 6.3 普通 UI 绘制与层级
 
 ```cpp
 void DrawHud(ImGuiContext* context) {
@@ -486,9 +488,18 @@ Overlay::GetOverlayManagerInstance()->RegisterUIDrawCallback(
     DrawHud,
     Overlay::UIFlags::None,
     drawHandle);
+
+uint32_t messageDrawHandle = 0;
+Overlay::GetOverlayManagerInstance()->RegisterUIDrawCallback(
+    DrawPluginNotice,
+    Overlay::UIFlags::None,
+    Overlay::OverlayPriority::Message,
+    messageDrawHandle);
 ```
 
-`DrawCallback` 始终在游戏主线程、当前 ImGui 帧内执行。注册/注销和交互状态修改会排队，在 RExtCore 下一次安全冲刷点生效。句柄稳定且不复用，0 表示无效句柄。普通 UI 默认不接管输入。
+`DrawCallback` 始终在游戏主线程、当前 ImGui 帧内执行。注册/注销、交互状态和优先级修改会排队，在 RExtCore 下一次安全冲刷点生效。句柄稳定且不复用，0 表示无效句柄。普通 UI 默认不接管输入。
+
+不传优先级的三参数重载使用 `OverlayPriority::DefaultUI`，即 `32500`：位于原生 HUD 上方、MenuSystem 下方，也低于原生 `LastAlwaysOn` 十字光标层。四参数重载用于需要固定业务层级的回调。
 
 `UIFlags`：
 
@@ -496,7 +507,7 @@ Overlay::GetOverlayManagerInstance()->RegisterUIDrawCallback(
 | --- | --- |
 | `None` | 只绘制，不主动接管键鼠 |
 | `Interactive` | 注册后初始进入交互状态 |
-| `DrawAfterConfig` | 在 Config 主窗口之后绘制，适合 Config 预览控件 |
+| `DrawAfterConfig` | 在 Config 主窗口构建完成后执行回调；用于读取当前帧的页面展开状态或绘制 Config 预览控件，不直接表示最终渲染层级 |
 
 交互状态可以动态切换：
 
@@ -506,7 +517,75 @@ overlay->SetUIDrawCallbackInteractive(drawHandle, true);
 overlay->SetUIDrawCallbackInteractive(drawHandle, false);
 ```
 
-`IsUIInteractive()` 返回全局交互状态；它由所有交互 UI 共同维护，不能假设只代表当前插件。
+处于交互状态的回调会临时提升到 `OverlayPriority::Topmost`，退出交互后恢复到其已保存的基础优先级，不会要求插件重复设置 `Topmost`。`IsUIInteractive()` 返回全局交互状态；它由所有交互 UI 共同维护，不能假设只代表当前插件。
+
+#### 6.3.1 OverlayPriority 与游戏 UI 层级
+
+RExtCore 已在 Core 私有实现中接管 Ogre RenderQueue 的 Overlay 分层。子插件只需要选择语义层级，不得自行 Hook RenderQueue、修改游戏 Overlay ZOrder 或接触 Ogre 类型。
+
+`OverlayPriority` 表示“在首个原生 priority 大于等于该值的 Overlay 前插入”的边界。在当前游戏版本中，原生顶层 Overlay 的 `ZOrder` 为 `0、50、100、…、450`，进入 RenderQueue 后按 `ZOrder * 100` 排序：
+
+| `OverlayPriority` | 数值 | 插入位置与典型用途 |
+| --- | ---: | --- |
+| `Field` | `0` | 最底层原生 Overlay 边界之前 |
+| `Inventory` | `5000` | 原生 `OverlayInventory` 边界之前 |
+| `Radio` | `10000` | 原生 `OverlayRadio` 边界之前 |
+| `Map` | `15000` | 原生 `OverlayMap` 边界之前 |
+| `MapViewRTT` | `20000` | 原生 `OverlayMapViewRTT` 边界之前 |
+| `Scoreboard` | `25000` | 原生 `OverlayScoreboard` 边界之前 |
+| `HUD` | `30000` | 原生 HUD Overlay 边界之前 |
+| `DefaultUI` | `32500` | 原生 HUD 之后、MenuSystem 之前；普通非交互 UI 的默认层级 |
+| `Menu` | `35000` | 原生 `OverlayMenu` 边界之前 |
+| `Menu2` | `40000` | 原生 `OverlayMenu2` 边界之前 |
+| `Message` | `42500` | MenuSystem 上方、原生 `LastAlwaysOn`/十字光标下方；消息提示和全局配置按钮使用该层 |
+| `LastAlwaysOn` | `45000` | 原生 `LastAlwaysOn` 边界之前 |
+| `Topmost` | `65534` | 所有原生 Overlay 之后；交互 UI、Config 及必须覆盖十字光标的元素使用该层 |
+
+**层级属于具体根 Overlay，不属于整个游戏 View。** 上表描述的是 10 个原生根 Overlay 的初始及稳定 ZOrder 边界，不代表 `MapView`、`InventoryView` 等某个 View 的全部元素都固定位于同名根层中：
+
+- 游戏的每个顶层 `OverlayContainer` 通过 `add2D` 选择自己的根 Overlay；同一 View 的控件可以分布在不同根层，也可以在显示状态变化时换层。部分通用控件未指定根层时默认加入 `OverlayHUD`。
+- `InventoryView` 的物品槽和列表容器创建并显示在 `OverlayInventory`（priority `5000`），不是 `OverlayHUD`；其中与普通游戏 HUD 共用的装备提示控件会在背包关闭时换到 `OverlayHUD`，打开 Inventory 时再回到 `OverlayInventory`。
+- 并非画面中所有“地图内容”都属于 `OverlayMap`。真正的 `OverlayMap` 元素使用 priority `15000`，如果与 `OverlayInventory` 在同一 viewport 同时可见，会排在物品槽之后；但主三维场景或 RenderTexture 底图在进入 Overlay group 之前就已完成渲染，`OverlayInventory` 当然可以显示在这些底图上方。
+- Ogre 只比较同一 viewport、同一 `RENDER_QUEUE_OVERLAY` 队列组中的元素顺序。不能仅凭一个 View 中的物品盖住了地图底图，就推断 `OverlayInventory` 被临时提升到了 `OverlayHUD`，也不能认为该 View 的所有元素都位于 `OverlayInventory`。
+
+因此，`OverlayPriority` 的数值仍然表示正确的根层插入边界；实际业务需要的是“覆盖某个根层中的元素”时使用对应枚举，而不能把整个游戏 View 当成一个不可拆分的视觉层。
+
+使用原则：
+
+- 普通 HUD、信息面板和消息以外的非交互 UI 使用无 priority 重载，保持 `DefaultUI`，不要为方便而普遍提升到 `Topmost`。
+- 需要覆盖 MenuSystem、但仍应位于游戏十字光标下方的全局控件使用 `Message`。
+- Config 窗口、由真实系统鼠标控制的交互 UI，以及明确要求覆盖十字光标的单个提示元素使用 `Topmost`。
+- 只要求某一帧或某个操作阶段改变层级时，应在条件成立时调用 `SetUIDrawCallbackPriority()`，并在条件结束时恢复到业务基础层级。
+- `DrawAfterConfig` 解决的是回调执行时机，不是层级。需要在本帧 Config 页面完成展开判定后读取 `IsConfigPageExpanded()` 的回调，应使用该标志；最终显示层级仍由 callback 的 priority 决定。
+
+#### 6.3.2 动态修改层级
+
+```cpp
+overlay->SetUIDrawCallbackPriority(
+    drawHandle,
+    previewActive
+        ? Overlay::OverlayPriority::Topmost
+        : Overlay::OverlayPriority::DefaultUI);
+```
+
+`SetUIDrawCallbackPriority()` 修改的是回调保存的基础优先级：
+
+- 在回调自身执行期间调用时，同一回调后续写入的窗口、文字和直接 draw-list 图元立即切换到新层级，当前帧即可生效；
+- 从其他线程或其他时机调用时，修改进入注册队列，在下一帧冲刷后生效；
+- 回调处于交互状态时仍由交互状态临时覆盖为 `Topmost`；退出交互后恢复这里保存的基础优先级，而不是硬编码回到 `DefaultUI`。
+
+避免每帧重复提交相同的优先级修改；插件应记录当前已应用的状态，只在目标层级变化时调用。
+
+#### 6.3.3 单 context 分层提交与插件约束
+
+RExtCore 内部只维护一个 ImGui context、一份 font atlas 和一次 `ImGui::NewFrame()` / `ImGui::Render()`。Core 在回调执行前设置当前层级，并自动为普通 ImGui 窗口以及 `AddText`、`AddRect` 等直接写入 `ImDrawList` 的图元插入私有层级边界。最终在 Ogre 原生 Overlay 的不同 priority 边界按层提交同一份 draw data，子插件无需也不得编写 Ogre 或 backend 分层代码。
+
+因此子插件必须遵守：
+
+- 只使用常规 `ImGui::Begin/End`、控件 API 和 draw-list 绘制；不要调用 `ImGui::NewFrame()`、`ImGui::Render()` 或任何 backend 的 `RenderDrawData()`；
+- 不要清空、重建、复制或重排 `ImDrawList::CmdBuffer`，也不要删除或改写 Core 插入的内部回调和边界记录；
+- 不要在回调外保存 `ImGuiContext*`、`ImDrawList*` 或 `ImDrawCmd*`；它们的生命周期仅覆盖当前 game-thread 帧构建；
+- 不要依赖固定的 Ogre 指针、Overlay 名称或 ZOrder 数字绕过 `OverlayPriority`；若现有命名层不能满足业务，应先评估在 Core 中增加新的语义边界，而不是暴露原始 priority。
 
 ### 6.4 Config 页面
 
@@ -533,7 +612,7 @@ Config 页回调只负责绘制页面内容：
 - 不要重复创建主 Config 窗口；
 - 不要处理主窗口滚动和标签切换；
 - 控件修改后直接调用 ConfigManager 保存，或修改已明确允许实时变化的业务状态；
-- `IsConfigPageExpanded(pageHandle)` 可用于只在当前页展开时绘制预览或拖动控件。
+- `IsConfigPageExpanded(pageHandle)` 可用于只在当前页展开时绘制预览或启用拖动。普通绘制回调若要在同一帧读取该结果，应使用 `UIFlags::DrawAfterConfig`；如果展开时还需要覆盖其他 UI，可同时将自身基础优先级动态设置为 `Topmost`，收起或关闭 Config 后恢复。
 
 `SetConfigWindowVisible()` 只打开/关闭主配置窗口。默认快捷键由 RExtCore 统一管理，子插件不需要注册同一快捷键。
 
@@ -546,7 +625,7 @@ overlay->PostDrawTask([](ImGuiContext* context) {
 });
 ```
 
-`PostOverlayMessage()` 立即返回，消息由 Overlay 队列异步展示、按时间淡出，最多保留固定数量的最新消息。`PostDrawTask()` 也会排队到后续游戏主线程帧，不应把关键业务状态更新或资源释放只放在该回调中；插件停止前应确保生命周期足以覆盖已经提交的任务。
+`PostOverlayMessage()` 立即返回，消息由 Overlay 队列异步展示、按时间淡出，最多保留固定数量的最新消息。消息统一在 `OverlayPriority::Message`（`42500`）提交，位于 MenuSystem 上方、原生十字光标下方。`PostDrawTask()` 也会排队到后续游戏主线程帧，并以 `DefaultUI` 执行；不应把关键业务状态更新或资源释放只放在该回调中，插件停止前应确保生命周期足以覆盖已经提交的任务。
 
 ### 6.6 文本输入、locale 与 Config 可见性
 
@@ -953,7 +1032,7 @@ Overlay::ImGuiKeyToWin32VirtualKey(winKey, vk);
 
 | 模块 | 接口 |
 | --- | --- |
-| Overlay | `RegisterImGuiInitCallback`、`RegisterUIDrawCallback`、`UnregisterUIDrawCallback`、`SetUIDrawCallbackInteractive`、`RegisterConfigPage`、`UnregisterConfigPage`、`IsConfigPageExpanded`、`SetConfigWindowVisible`、`IsConfigWindowVisible`、`GetCurrentLocaleTag`、locale 回调、文本输入回调、`AddTextInputCharactersUTF16`、`PostDrawTask`、`PostOverlayMessage`、`IsUIInteractive`、`GetOverlayManagerInstance` |
+| Overlay | `RegisterImGuiInitCallback`、两个 `RegisterUIDrawCallback` 重载、`UnregisterUIDrawCallback`、`SetUIDrawCallbackInteractive`、`SetUIDrawCallbackPriority`、`RegisterConfigPage`、`UnregisterConfigPage`、`IsConfigPageExpanded`、`SetConfigWindowVisible`、`IsConfigWindowVisible`、`GetCurrentLocaleTag`、locale 回调注册/注销、文本输入回调注册/注销、`AddTextInputCharactersUTF16`、`PostDrawTask`、`PostOverlayMessage`、`IsUIInteractive`、`GetOverlayManagerInstance`；含 `OverlayPriority`、`UIFlags`、`ConfigPage` 公共类型 |
 | Config | `GetConfigManagerInstance`、文件注册/注销、五种读取、五种写入、`Reload`、变更回调注册/注销 |
 | Event | 生命周期/切图/反初始化/UI 状态回调、`RegisterLoadLibCallback` / `UnregisterLoadLibCallback`、`RegisterUnloadLibCallback` / `UnregisterUnloadLibCallback`、`PostMainThreadTask`、窗口消息处理器注册/注销、`GetEventManagerInstance` |
 | Input | `GetInputManagerInstance`、按键事件观察、设备/按键捕获、Runtime 查询、按键状态、十字光标位置、游戏按键注入 |
@@ -964,7 +1043,7 @@ Overlay::ImGuiKeyToWin32VirtualKey(winKey, vk);
 | Components | `GameControlButton`、`CrosshairContextMenu` |
 | Common | `i18n.h` 文本管理、`string_utils.h` 字符串分割与基础处理、`my_debug.h` 调试日志、ImGui `ImGuiKeyChord` 辅助库 |
 
-`Init()`、`FlushPendingCallbacks()`、`Start()`、`Stop()`、`InstallWndProcBase()`、`RenderFrame()`、`OnPresentDX9()`、`OnSwapGL()` 等宿主驱动函数不由子插件调用。SDK 不提供 Ogre 插件入口、游戏 ABI 头、内部路径/Manifest 实现头或 Hook backend 头。
+`Init()`、`FlushPendingCallbacks()`、`Start()`、`Stop()`、`InstallWndProcBase()`、`ObserveD3D9Present()`、`ObserveOpenGLSwap()`、`OnBeforeDX9Reset()`、`OnSceneManagerCreated()` 等宿主驱动函数不由子插件调用。SDK 不提供 Ogre 插件入口、游戏 ABI 头、内部路径/Manifest 实现头或 Hook backend 头，也不把 Ogre RenderQueue、OverlayElement 或 ImGui backend 分层实现暴露给子插件。
 
 `Common/Debugger/my_debug.h` 是公开的单头文件日志入口。SDK 默认包含 `my_debug_simple_impl.h`，通过 Windows 调试器输出日志，不要求 plog 或其他第三方库。仓库内的宿主模块通过 `MY_DEBUG_USE_PLOG` 选用文件日志后端；`my_debug_plog_impl.h` 和 plog 均不进入 SDK。子插件应继续使用统一的 `DebugPrint`、`DumpStack`、`DumpHex` 等宏，不要自行引入 plog，也不要直接依赖 `remote_debug.h`。
 
