@@ -1,8 +1,8 @@
 # RExtCore 子插件开发与接口指南
 
-> 适用版本：RExtCore 产品版本 `2.1.0`，兼容基线 `rextcoreCompatVersion: 1.1.0`，插件协议 `schemaVersion: 1`  
+> 适用版本：RExtCore 产品版本 `2.2.0`，兼容基线 `rextcoreCompatVersion: 1.2.0`，插件协议 `schemaVersion: 1`  
 > 适用对象：开发、联调、发布 RExtCore 子插件的开发者  
-> 配套文档：[插件分发、安装与加载方案](RExt插件分发、安装与加载方案.md)
+> 配套文档：[插件分发、安装与加载方案](plugin_installation_and_loading_design.md)、[Ogre 纹理接入与 ImGui 绘制示例](ogre_texture_imgui_guide.md)
 
 本文只描述当前 SDK 中真实导出、可由子插件使用的接口。`manifest.yaml` 是运行期版本、依赖和文件信息的唯一事实源；`version.rc` 只是 Windows 二进制元数据，不参与兼容判断。
 
@@ -55,7 +55,7 @@ RExtCore SDK 只提供子插件开发和运行所需的稳定接口：
 SDK 目录必须作为同一套发布产物整体使用，其中的 DLL、LIB、头文件、Manifest 和文档来自同一次构建：
 
 ```text
-rext-sdk-2.1.0/
+rext-sdk-2.2.0/
   include/
     RExtCore/...
     Common/...
@@ -71,6 +71,7 @@ rext-sdk-2.1.0/
   docs/
     subplugin_development_guide.md
     plugin_installation_and_loading_design.md
+    ogre_texture_imgui_guide.md
   manifest.yaml
   VERSION.txt
   SHA256SUMS.txt
@@ -161,7 +162,7 @@ ImGui 实现只由 RExtCore.dll 提供。子插件自行编译 ImGui 会产生�
 
 新增导出通常提升 Minor；删除导出、修改签名、破坏共享结构布局或既有函数契约时提升 Major。纯内部修复且没有可观察契约变化时不必提升兼容版本。子插件记录“当前 SDK 的兼容基线”即可，不存在 `minimumRextcoreExportLevel` 或逐函数接口级别。
 
-当前 SDK 对应 RExtCore 产品版本 `2.1.0`、兼容基线 `1.1.0`。使用该 SDK 新建的插件默认声明 `rextcoreCompatVersion: "1.1.0"`；如果经过验证只依赖更早的兼容接口，也可以按实际最低能力要求声明旧基线。
+当前 SDK 对应 RExtCore 产品版本 `2.2.0`、兼容基线 `1.2.0`。使用该 SDK 新建的插件默认声明 `rextcoreCompatVersion: "1.2.0"`；如果经过验证只依赖更早的兼容接口，也可以按实际最低能力要求声明旧基线。
 
 ### 3.2 游戏兼容信息
 
@@ -328,16 +329,21 @@ RExtCore 在加载任何 DLL 前先验证所有启用插件：
 | 对象 | 作用 |
 | --- | --- |
 | `FunctionPtrItem` | 带类型的远程函数指针，负责调用约定与 ABI 适配 |
-| `HookSlot` / `IatHookSlot` | 一个 Hook 节点，保存 hook、trampoline、original |
-| `ChainHookManager` | 为同一目标函数维护有序调用链、事务提交和 original 查询 |
+| `HookSlot` / `IatHookSlot` / `CallSiteHookSlot` | Inline、IAT、直接相对分支 Hook 节点，保存 hook、trampoline、original |
+| `ChainHookManager` | 为函数入口、IAT 和直接相对分支维护有序调用链、事务提交和 original 查询 |
 
 > **性能提示：**`remote_function_type.h` 和 `remote_class_init.h` 的模板会在编译期完成函数指针转换、调用约定识别和函数签名推导。只要使用这些能力，就应按 [2.1.1](#211-hook-类型抽象的优化要求) 开启 `/O2`、`/GL` 并保持 `/LTCG`；否则强转后的函数指针调用可能残留多层无意义的跳转和包装调用，在 Hook 热路径上产生额外开销。
 
-`IHookSlot` 是统一基类。`HookSlot<Func>` 表示 Inline Hook 节点；`IIatHookSlot` 表示 IAT Hook 接口，`IatHookSlot<Func>` 是具体实现。业务代码通常直接使用模板推导构造：
+`IHookSlot` 是统一基类。`HookSlot<Func>` 表示 Inline Hook 节点；`IIatHookSlot` 表示 IAT Hook 接口；`ICallSiteHookSlot` 表示直接相对分支 Hook 接口。业务代码通常直接使用模板推导构造：
 
 ```cpp
 HookSlot slot { &Class::m_targetFunction, &MyHook };
 IatHookSlot iat { "", "version.dll", "GetFileVersionInfoW", &MyIatHook };
+CallSiteHookSlot callSite {
+    &Class::m_callSiteAddress,
+    &MyCallSiteHook,
+    HookTool::DirectBranchMode::Auto
+};
 ```
 
 ### 5.2 调用链语义
@@ -348,7 +354,9 @@ IatHookSlot iat { "", "version.dll", "GetFileVersionInfoW", &MyIatHook };
 - `CallTrampoline(...)`：调用链中的下一个节点；保留其他 Hook 时必须优先使用；
 - `CallOriginal(...)`：绕过剩余 Hook，直接调用真实函数，仅用于明确要求独占目标的场景。
 
-同一目标函数的 Inline 节点按注册顺序执行。IAT 链按 `(目标模块, 被导入 DLL, 导入符号)` 建立独立 segment，链尾直接接真实函数。`StartTransaction()` / `EndTransaction()` 可以嵌套；只有最外层事务结束才统一提交链和 IAT 槽更新。
+同一目标函数的 Inline 节点按注册顺序执行。IAT 链按 `(目标模块, 被导入 DLL, 导入符号)` 建立独立 segment。直接相对分支链按 E8/E9 指令地址建立独立链，两者链尾都直接接真实目标函数。`StartTransaction()` / `EndTransaction()` 可以嵌套；只有最外层事务结束才统一提交链、IAT 槽和调用点字节。
+
+`CallOriginal()` 只绕过当前逻辑链中的后续节点。调用点或 IAT 的 `original` 是真实目标地址；该目标入口若另有 Inline Hook，直接调用这个地址仍会自然进入目标入口的 Inline 链。需要使用 `CallTrampoline()` 保留同链后续节点。
 
 ### 5.3 推荐的 ClassHookAutoInitializer 写法
 
@@ -379,7 +387,7 @@ public:
 
 - Hook 类的 this 布局必须与 ABI 基类一致；`ClassHookAutoInitializer` 目前只允许一个非 Hook 父类；
 - `m_isClassHookRegistered` 是框架约定的静态注册哨兵，必须保留该名称；
-- `ClassHookResource<Derived>::m_groupHooks` 必须登记全部需要同组安装/卸载的槽；
+- `ClassHookResource<Derived>::m_groupHooks` 可以登记 Inline、IAT 和 CallSite 槽，框架会按槽的 `HookSlotType` 分发；
 - `RemoteClassAutoInitializer` 用于解析符号、RVA 或 vtable 偏移，不能代替 Hook 分组管理。
 
 ### 5.4 初始化与卸载顺序
@@ -421,6 +429,8 @@ hooks->EndTransaction();
 
 `QueryOriginalFunction(target)` 返回 `OriginalFunctionHandle`。它提供无锁的 `Get()` 和 `IsHooked()`，并随链创建/拆除同步；句柄失效后 `Get()` 返回 `nullptr`。`OriginalFunctionState` 是该句柄共享的底层状态，业务代码通常不需要直接操作。
 
+调用点链使用独立的 `QueryOriginalCallSite(callSiteAddress)`。它和函数入口查询分离，避免 E9 函数入口地址同时作为函数地址和调用点地址时产生语义混淆。
+
 ### 5.6 IAT Hook
 
 `IatHookSlot` 需要提供：
@@ -431,6 +441,73 @@ hooks->EndTransaction();
 - `hookFn`：与目标签名一致的函数。
 
 注册后由 `ChainHookManager` 解析并填充真实函数地址和 IAT 槽列表。与 Inline Hook 相同，槽对象必须在注销成功后才能释放。IAT segment 与 Inline 链解耦，链尾直接调用真实函数。
+
+### 5.7 直接相对分支/CallSite Hook
+
+`CallSiteHookSlot<Func>` 用于直接相对分支，当前只接受：
+
+| 原首字节 | 结果 | 约束 |
+| --- | --- | --- |
+| `E8 rel32` | `ResolvedBranchKind::CallRel32` | 调用者函数里的直接相对 `CALL` |
+| `E9 rel32` | `ResolvedBranchKind::JumpRel32` | 仅用于函数入口或跳转 thunk |
+
+`DirectBranchMode::Auto` 自动识别 E8/E9；也可以使用 `CallRel32Only` 或 `JumpRel32Only` 明确限定。短跳 `EB rel8`、条件跳转、`FF /2`/`FF /4` 间接调用/跳转和远跳均不支持自动模式。把普通函数中途的 E9 作为跳转入口使用会破坏调用栈语义，调用方必须保证 E9 位于入口或 thunk。当前安全字节写入实现面向 Windows x86，其他平台注册会失败。
+
+调用点槽的回调签名必须是被调用函数的签名，而不是包含该指令的 caller 函数签名。`FunctionPtrItem` 会按该签名处理调用约定、参数和返回值。
+
+```cpp
+HookTool::FunctionPtrItem<void*> g_site = nullptr;
+
+int __cdecl OnCalled(int value) {
+    return CallSite.CallTrampoline(value) + 1;
+}
+
+inline HookTool::CallSiteHookSlot<int (__cdecl*)(int)> CallSite {
+    &g_site,
+    &OnCalled,
+    HookTool::DirectBranchMode::Auto
+};
+```
+
+安装和注销必须位于事务之间：
+
+```cpp
+auto* hooks = HookTool::GetChainHookManagerInstance();
+hooks->StartTransaction();
+const bool registered = hooks->RegisterCallSiteSlot(&callSite);
+hooks->EndTransaction();
+
+hooks->StartTransaction();
+const bool removed = hooks->UnregisterCallSiteSlot(&callSite);
+hooks->EndTransaction();
+```
+
+事务行为：
+
+- 注册只验证原字节、解码目标、建立链和登记待提交状态，不立即写调用点；
+- 只有最外层 `EndTransaction()` 才写入 E8/E9；
+- 嵌套内层结束不会提交或恢复；
+- 最后一个节点注销时，在最外层事务结束恢复原始五字节；
+- 登记后在同一事务内注销不会产生实际代码写入。
+
+调用点链的 `original` 始终是原 E8/E9 直接解码出的 callee 地址，不是该 callee 的 Inline trampoline。CallSite 与 callee 入口的 Inline Hook 位于不同地址时可以正常共存：
+
+```text
+caller 的 E8 CallSite Hook
+  -> 后续 CallSite 节点
+  -> 原始 callee 地址
+  -> callee 入口 Inline Hook
+  -> 原始函数逻辑
+```
+
+- `CallTrampoline()` 保留后续 CallSite 节点，并最终调用原始 callee；
+- 不调用 trampoline 直接返回会跳过原始 callee，也就不会进入 callee 的 Inline 链；
+- `CallOriginal()` 绕过后续 CallSite 节点，但直接调用原始 callee 地址，因此仍会命中 callee 入口上的 Inline Hook；
+- 每个节点链只有同一物理地址上同时存在不兼容补丁时才会失败，例如同一个入口既注册 Inline 又注册 CallSite。
+
+旧插件不需要修改。`HookSlotType` 只在末尾追加 `CallSite`，既有 Inline/IAT 槽布局、虚表和导出不变；使用 `CallSiteHookSlot` 的新插件需要匹配版本的新 `RExtCore.dll/lib` 和头文件。
+
+独立回归测试位于 `test/chain_hook_manager_callsite_test`。它只编译 HookTool 所需模块和测试入口，不编译完整 `RExtCore.dll`。
 
 ## 6. Overlay 开发
 
@@ -645,6 +722,151 @@ overlay->RegisterLocaleChangedCallback(OnLocaleChanged, nullptr, localeHandle);
 
 注册成功后回调会立即收到当前值一次，之后只在语言实际变化时通知。子插件不要每帧比较 locale 字符串；在回调中统一刷新自己的文本对象即可。`configFile` 不属于 Overlay 的全局语言配置，插件自己的页面翻译状态亦由插件维护。
 
+### 6.7 Ogre 纹理与 RTT 绘制
+
+`OverlayManager` 可以把游戏或子插件已经创建好的 Ogre 2D 纹理、RTT 纹理接入当前 ImGui Overlay。绘制时不复制像素，也不需要子插件向 RExtCore 传递 `Ogre::TexturePtr` 或缓存的 DX9/OpenGL 原生句柄；插件只保存一个稳定的逻辑句柄，再用 helper 或标准 ImGui 接口提交绘制。完整的最小模板见 [Ogre 纹理接入与 ImGui 绘制示例](ogre_texture_imgui_guide.md)。
+
+首版支持 Direct3D9 与 OpenGL 3.3+。OpenGL 2.x 不在支持范围内。可接入对象是已加载或运行时可用的 1D/2D Ogre 纹理及其 RTT；Cube、3D 等类型会报告为 `Unsupported`。纹理桥不解析 Ogre Material、Technique、Pass 或 TextureUnitState，也不会模拟它们的滚动、旋转、动画帧或 Shader 效果。需要显示材质的最终画面时，由资源拥有者先渲染到 RTT，再注册该 RTT。
+
+使用的公共头文件：
+
+```cpp
+#include <RExtCore/Overlay/overlay_manager.h>
+#include <RExtCore/Overlay/ogre_texture_types.h>
+#include <RExtCore/Overlay/ogre_texture_helpers.h>
+```
+
+基本流程：
+
+1. 确认目标纹理已经由游戏或子插件创建并可用。RExtCore 不会替调用方调用 Ogre 的 `load()`。
+2. 在游戏主线程或渲染线程，用名称、资源组或 Ogre ResourceHandle 注册纹理，保存返回的逻辑句柄。句柄稳定且永不复用，`0` 表示无效。
+3. 在绘制时用 `GetOgreTextureInfo()` 查询状态。只有 `Ready` 才使用其宽高、RTT 标记和 UV 元数据。纹理未出现、仍在加载、切图失效或设备丢失时跳过绘制即可，恢复可用后无需重新注册。
+4. 用 `ImageOgreTexture()`、`DrawOgreTexture()` 或标准 ImGui 图元 API 绘制。
+5. 不再使用该纹理时调用 `UnregisterOgreTexture()`。插件停止时必须释放自身仍持有的全部纹理句柄。
+
+注册、注销与查询接口：
+
+| 接口 | 作用 |
+| --- | --- |
+| `RegisterOgreTextureByName(name, group, refMode, filterMode, flags, outHandle)` | 按 Ogre 纹理名和资源组注册。`group` 为 `nullptr` 或空字符串时使用 `Autodetect`。返回 `true` 表示请求已被接受，随后通过 `GetOgreTextureInfo()` 观察实际状态 |
+| `RegisterOgreTextureByResourceHandle(resourceHandle, refMode, filterMode, flags, outHandle)` | 按 Ogre 资源句柄注册，适用于调用方已经拿到 `Resource::getHandle()` 的场景 |
+| `UnregisterOgreTexture(handle)` | 释放调用方持有的注册。之后句柄永久无效，延迟提交的 ImGui 绘制会被安全跳过 |
+| `SetOgreTextureFilterMode(handle, filterMode)` | 修改该注册的采样过滤方式，只影响 RExtCore 对该纹理的绘制，不修改 Ogre 原纹理的采样配置 |
+| `GetOgreTextureInfo(handle, outInfo)` | 查询当前状态、过滤方式、宽高以及是否为 RTT。它也是业务判断纹理是否可绘制的接口 |
+| `GetOgreImTextureID(handle)` | 取得可直接交给 ImGui 的 `ImTextureID`。普通场景优先使用 `OgreTextureRef()` 或绘制 helper |
+
+注册时必须选择引用策略：
+
+| `OgreTextureRefMode` | 适用场景与行为 |
+| --- | --- |
+| `WeakLookup` | 纹理由游戏或资源组管理，插件只观察它。RExtCore 不长期持有该纹理；同名资源重新加载或切图重建后可以重新绑定。地图资源、临时界面纹理通常使用此模式 |
+| `HoldRef` | 纹理需要由此次注册保持存活，例如插件自建且由插件管理的 RTT。它只维持注册对纹理资源的引用，不代表 RExtCore 接管 RTT 的 `Viewport`、更新开关或其他生产者对象；插件仍须主动销毁自建资源 |
+
+`OgreTextureFilterMode` 支持 `Linear`（默认，双线性）和 `Point`（最近邻）。放大像素图、无平滑缩放的状态图标或调试纹理可使用 `Point`，其余场景优先保持 `Linear`。
+
+`OgreTextureFlags` 可按位组合，使用 `OgreTextureFlags::A | OgreTextureFlags::B`：
+
+| 标志 | 含义 |
+| --- | --- |
+| `None` | 普通 2D 纹理的默认选项 |
+| `IsRenderTarget` | 声明这是 RTT。RTT 的 usage 通常也能被自动识别；创建时尚未完整初始化的手动纹理可显式添加此标志 |
+| `ReleaseOnMapSwitch` | 新地图切换开始时自动注销该注册。它只释放注册本身，不会代替插件销毁自建的 RTT、`Viewport`、更新开关或渲染监听器 |
+
+`OgreTextureStatus` 是业务查询状态：
+
+| 状态 | 含义 |
+| --- | --- |
+| `Pending` | 注册请求已被接受，纹理正在等待或重新等待可用 |
+| `Ready` | 当前纹理可以绘制 |
+| `Missing` | 当前按名称、资源组或资源句柄找不到对应纹理 |
+| `Invalidated` | 已找到资源，但资源卸载、切图、重新加载或图形设备丢失/重置期间暂时不可用；恢复后会自动重新检查 |
+| `Unsupported` | 对象不是可接入的 1D/2D 纹理，例如 Cube 或 3D 纹理 |
+| `Released` | 该注册已显式注销、随切图释放或随游戏反初始化清理 |
+
+`OgreTextureInfo` 的 `width`、`height` 只在资源可用后有效，`isRenderTarget` 表示 RTT 身份，`filterMode` 是当前注册使用的过滤方式，`uv0` / `uv1` 是归一化后的逻辑采样范围。`Released` 仅用于短期诊断：RExtCore 只保留最近 64 个释放快照，较早句柄以及从未分配的句柄会让 `GetOgreTextureInfo()` 返回 `false`。业务不能把释放快照当作长期状态记录。
+
+`ogre_texture_helpers.h` 提供以下 header-only 辅助函数：
+
+| 辅助函数 | 作用 |
+| --- | --- |
+| `OgreTextureRef(handle)` | 把逻辑句柄转换为标准 ImGui API 使用的 `ImTextureRef`；句柄为 `0` 时得到无效纹理引用 |
+| `MapOgreTextureSubUV(info, logicalUv0, logicalUv1, outUv0, outUv1)` | 把调用方定义的逻辑子矩形转换为最终采样 UV。输入和输出均以左上角为 `(0,0)`、右下角为 `(1,1)`，当前 DX9 与 OpenGL 后端都不需要额外翻转 |
+| `ImageOgreTexture(handle, size, logicalUv0, logicalUv1, bgCol, tintCol)` | 在当前 ImGui 窗口中按光标位置绘制，布局和染色语义等同 `ImGui::ImageWithBg`。仅在 `Begin()` / `End()` 之间调用；纹理未 `Ready` 时自动跳过 |
+| `DrawOgreTexture(drawList, handle, pMin, pMax, logicalUv0, logicalUv1, tintCol)` | 直接向 `ImDrawList` 的 `pMin..pMax` 矩形提交纹理，适合 HUD、背景/前景 draw list 或自绘组件。只有 `Ready` 时返回 `true` |
+
+`ogre_texture_types.h` 还提供 `HasOgreTextureFlag(flags, flag)` 用于检查标志，以及 `EncodeOgreImTextureID()`、`IsOgreImTextureID()`、`DecodeOgreTextureHandle()` 这组低层整数转换函数。普通组件优先使用 `OgreTextureRef(handle)` 或 `GetOgreImTextureID(handle)`；只有确实需要把 ImGui 绘制引用还原成逻辑句柄时才使用解码函数。业务状态与注销操作应保存逻辑句柄，不要自行解析或假定绘制引用的位布局。
+
+在普通 ImGui 窗口内绘制时：
+
+```cpp
+Overlay::OgreTextureInfo info{};
+if (overlay->GetOgreTextureInfo(g_textureHandle, info) &&
+    info.status == Overlay::OgreTextureStatus::Ready) {
+    // 只显示纹理左上角的 1/4 子区域；最后一个参数控制染色与透明度。
+    Overlay::ImageOgreTexture(
+        g_textureHandle,
+        ImVec2(160.0f, 160.0f),
+        ImVec2(0.0f, 0.0f),
+        ImVec2(0.5f, 0.5f),
+        ImVec4(0.0f, 0.0f, 0.0f, 0.0f),
+        ImVec4(1.0f, 1.0f, 1.0f, 0.72f));
+}
+```
+
+直接向当前帧的背景 draw list 提交居中组件：
+
+```cpp
+const ImVec2 displaySize = ImGui::GetIO().DisplaySize;
+const float side = (std::min)(180.0f, (std::min)(displaySize.x, displaySize.y) * 0.25f);
+const ImVec2 pMin((displaySize.x - side) * 0.5f, (displaySize.y - side) * 0.5f);
+const ImVec2 pMax(pMin.x + side, pMin.y + side);
+
+Overlay::DrawOgreTexture(
+    ImGui::GetBackgroundDrawList(),
+    g_textureHandle,
+    pMin,
+    pMax,
+    ImVec2(0.0f, 0.0f),
+    ImVec2(1.0f, 1.0f),
+    IM_COL32(255, 255, 255, 184)); // 白色染色叠加约 72% 不透明度
+```
+
+`tintCol` 会与纹理颜色及 Alpha 相乘。对白底透明边的原生素材，可以只设置顶点色把它染成任意颜色，例如橙红色 `IM_COL32(255, 104, 48, 220)`；黑色边会保持黑色，透明区域仍然透明。只想调整可见度时使用白色 RGB 加目标 Alpha。`ImageOgreTexture` 接受 `ImVec4`，`DrawOgreTexture` 和 `ImDrawList::AddImage` 接受 `ImU32`。
+
+必须使用标准 ImGui API 自定义几何或交互时，可按下面的等价步骤绘制：
+
+```cpp
+Overlay::OgreTextureInfo info{};
+if (overlay->GetOgreTextureInfo(handle, info) &&
+    info.status == Overlay::OgreTextureStatus::Ready) {
+    ImVec2 uv0{};
+    ImVec2 uv1{};
+    Overlay::MapOgreTextureSubUV(
+        info,
+        ImVec2(0.0f, 0.0f),
+        ImVec2(0.5f, 0.5f),
+        uv0,
+        uv1);
+    ImGui::ImageWithBg(
+        Overlay::OgreTextureRef(handle),
+        ImVec2(160.0f, 160.0f),
+        uv0,
+        uv1,
+        ImVec4(0.0f, 0.0f, 0.0f, 0.0f),
+        ImVec4(1.0f, 1.0f, 1.0f, 0.72f));
+}
+```
+
+实现和使用时遵守以下边界：
+
+- 所有纹理注册、注销、过滤方式修改和状态查询都只允许在游戏主线程或渲染线程调用；绘制回调本身满足这一要求。不要把纹理句柄交给工作线程操作。
+- `GetOgreImTextureID()` 和 `OgreTextureRef()` 得到的值应视为当前注册的绘制引用，不要把它当作 DX9/OpenGL 原生句柄或跨插件传递的资源所有权。
+- 纹理未 `Ready` 时直接跳过绘制。不要轮询强行加载资源，也不要因为一次 `Pending`、`Missing` 或 `Invalidated` 就永久丢弃句柄。
+- RTT 与普通纹理的方向一致，逻辑 UV 始终从左上到右下；不要在 OpenGL 下额外执行 `1 - v`。
+- 纹理资源由谁创建，谁负责停止更新并销毁。`StartGameDeinit` 时，拥有 RTT 的插件应先在自己的回调中停更新、移除相关监听器和 `Viewport`、销毁 RTT。正常窗口关闭时还必须注册 [8.4 窗口关闭回调](#84-窗口关闭回调)，在游戏原始关闭流程开始前完成同样的销毁；只依赖 `RextPlugin_Stop()` 可能过晚。RExtCore 会在插件清理完成后注销其仍保留的纹理注册并安全跳过后续绘制。
+- `WeakLookup` 与 `ReleaseOnMapSwitch` 只处理纹理注册的生命周期，不接管插件自己维护的 Ogre 对象。
+- 如果插件只是接入已有纹理，应先通过自己的资源适配逻辑取得稳定的纹理名、资源组或 ResourceHandle，再调用本指南接口。RExtCore 的公共纹理 API 不暴露 Ogre Material 或 TextureUnitState。
+
 ## 7. Config 服务
 
 ### 7.1 文件句柄
@@ -709,6 +931,7 @@ config->UnregisterConfigChangedCallback(callbackHandle);
 | StartLoop / EndLoop | 主循环启动边界和结束边界 |
 | StartSwitchMap / EndSwitchMap | 地图切换开始和结束 |
 | StartGameDeinit / EndGameDeinit | 游戏业务反初始化边界 |
+| WindowClose | 游戏窗口收到 `WM_CLOSE` 后、原始游戏关闭处理开始前同步执行 |
 | MapView / ChatLogView / InventoryView | 游戏 UI 状态变化 |
 | MenuSystem | 游戏菜单系统状态变化 |
 | LoadLib / UnloadLib | Ogre 动态库加载成功后、实际卸载前 |
@@ -883,6 +1106,33 @@ using WindowMessageHandleFunction =
 
 `InstallWndProcBase()` 由 RExtCore 的窗口 Hook 调用，不属于子插件 SDK API。子插件只注册处理器，不重复安装 WndProc。
 
+### 8.4 窗口关闭回调
+
+创建并拥有 Ogre RTT、RenderTexture、Viewport 或其他随窗口销毁的图形资源的插件，应通过 `RegisterWindowCloseCallback()` 接收主动关闭通知：
+
+```cpp
+void OnWindowClose() noexcept {
+    // 先停止业务更新与新绘制。
+    g_visible = false;
+
+    // 先注销纹理引用，再销毁本插件拥有的 RTT、Viewport、
+    // RenderTexture、更新开关和渲染监听器。清理必须可重复调用。
+    ReleaseRegisteredTextures();
+    DestroyPluginOwnedGraphicsResources();
+}
+
+uint32_t g_windowCloseHandle = 0;
+Event::GetEventManagerInstance()->RegisterWindowCloseCallback(
+    OnWindowClose,
+    g_windowCloseHandle);
+```
+
+该回调在游戏窗口过程收到 `WM_CLOSE` 时同步执行，早于游戏原始的窗口关闭处理。RExtCore 会先运行全部 `WindowClose` 回调，再清理自己的纹理注册与 ImGui 后端，最后才把消息交给游戏原始处理。因此，资源拥有者必须在这里释放自己的 RTT 及其他 Ogre 图形对象；仅依赖 `StartGameDeinit` 或 `RextPlugin_Stop()` 可能已经晚于游戏销毁图形设备。
+
+回调没有参数，运行在窗口消息所在的主线程。它只负责短小、幂等的同步清理：不要创建 UI、不要等待其他线程、不要调用 `DestroyWindow`，也不要吞掉关闭消息。命令注册与其他 Event 回调一样排队生效；停止插件时调用 `UnregisterWindowCloseCallback(g_windowCloseHandle)` 并清零句柄。
+
+`WindowClose` 只覆盖经过游戏窗口过程的正常关闭路径，不保证强制结束进程、系统关机或其他跳过消息的退出方式。`StartGameDeinit` 与 `RextPlugin_Stop()` 中的清理仍须保留，并与窗口关闭路径共享同一份可重复调用的释放函数。只接入外部纹理、不拥有 Ogre 图形对象的插件通常只需注销纹理句柄；创建 RTT 或其 `Viewport` 的插件必须主动销毁这些对象。
+
 ## 9. Input 服务
 
 ### 9.1 被动观察
@@ -1033,10 +1283,12 @@ Overlay::ImGuiKeyToWin32VirtualKey(winKey, vk);
 | 模块 | 接口 |
 | --- | --- |
 | Overlay | `RegisterImGuiInitCallback`、两个 `RegisterUIDrawCallback` 重载、`UnregisterUIDrawCallback`、`SetUIDrawCallbackInteractive`、`SetUIDrawCallbackPriority`、`RegisterConfigPage`、`UnregisterConfigPage`、`IsConfigPageExpanded`、`SetConfigWindowVisible`、`IsConfigWindowVisible`、`GetCurrentLocaleTag`、locale 回调注册/注销、文本输入回调注册/注销、`AddTextInputCharactersUTF16`、`PostDrawTask`、`PostOverlayMessage`、`IsUIInteractive`、`GetOverlayManagerInstance`；含 `OverlayPriority`、`UIFlags`、`ConfigPage` 公共类型 |
+| Overlay 纹理 | `RegisterOgreTextureByName`、`RegisterOgreTextureByResourceHandle`、`UnregisterOgreTexture`、`SetOgreTextureFilterMode`、`GetOgreTextureInfo`、`GetOgreImTextureID`；含 `OgreTextureRefMode`、`OgreTextureFilterMode`、`OgreTextureFlags`、`HasOgreTextureFlag`、`OgreTextureStatus`、`OgreTextureInfo` 公共类型及低层 `EncodeOgreImTextureID` / `IsOgreImTextureID` / `DecodeOgreTextureHandle` 辅助函数 |
+| Overlay 纹理辅助 | `ogre_texture_helpers.h` 的 `OgreTextureRef`、`MapOgreTextureSubUV`、`ImageOgreTexture`、`DrawOgreTexture` |
 | Config | `GetConfigManagerInstance`、文件注册/注销、五种读取、五种写入、`Reload`、变更回调注册/注销 |
-| Event | 生命周期/切图/反初始化/UI 状态回调、`RegisterLoadLibCallback` / `UnregisterLoadLibCallback`、`RegisterUnloadLibCallback` / `UnregisterUnloadLibCallback`、`PostMainThreadTask`、窗口消息处理器注册/注销、`GetEventManagerInstance` |
+| Event | 生命周期/切图/反初始化/窗口关闭/UI 状态回调、`RegisterWindowCloseCallback` / `UnregisterWindowCloseCallback`、`RegisterLoadLibCallback` / `UnregisterLoadLibCallback`、`RegisterUnloadLibCallback` / `UnregisterUnloadLibCallback`、`PostMainThreadTask`、窗口消息处理器注册/注销、`GetEventManagerInstance` |
 | Input | `GetInputManagerInstance`、按键事件观察、设备/按键捕获、Runtime 查询、按键状态、十字光标位置、游戏按键注入 |
-| Hook | `GetChainHookManagerInstance`、Inline/IAT 注册/注销、事务、`QueryOriginalFunction`、`OriginalFunctionHandle` |
+| Hook | `GetChainHookManagerInstance`、Inline/IAT/CallSite 注册/注销、事务、`QueryOriginalFunction`、`QueryOriginalCallSite`、`OriginalFunctionHandle` |
 | Hook 辅助 | `module_utils.h` 模块查询、`remote_function_type.h` 函数/槽类型、`remote_class_init.h` 远程类与 Hook 分组辅助、`stub_function_manager.h`、`virtual_function_utils.h` |
 | RenderWindow | `RenderWindowState`、`RenderWindowFrameCache` |
 | PluginSystem | `GetSubPluginConfigDirectory`、`GetSubPluginLogDirectory` |
@@ -1058,7 +1310,7 @@ Overlay::ImGuiKeyToWin32VirtualKey(winKey, vk);
 3. `originalInfo.rwr_game.exe.originalExeSha256` 是当前官方原版 EXE 的 SHA-256；
 4. 导出 `RextPlugin_Start` 和 `RextPlugin_Stop`，没有 `dllStartPlugin/dllStopPlugin`；
 5. 普通 Hook 分组在 Stop 中逆序 `UninitHookGroup()`；DX9/OpenGL 等 Ogre 渲染插件 Hook 已在对应 unload 回调、目标 DLL 实际卸载前拆除；
-6. 所有 Event/Config/Overlay/Input/窗口消息句柄在 Stop 中注销；
+6. 所有 Event/Config/Overlay/Input/窗口消息句柄与纹理逻辑句柄在 Stop 中注销；创建 RTT 的插件已注册 `WindowClose` 回调，并能在该回调及 `StartGameDeinit` 中幂等地停止更新、销毁自建的 `Viewport`、`RenderTexture` 和 RTT；
 7. 配置、日志、字体、模板和其他运行文件使用 `std::filesystem` 和 UTF-8；
 8. 不在插件中编译 ImGui 本体或 backend，不链接第二个 RExtCore 版本，且 `imconfig.h` 与其他 ImGui 头文件均与 SDK 原文件完全一致；
 9. 已用 SDK Release `/MT` Win32 `/utf-8` 工程完成编译、加载和停止测试；
@@ -1072,6 +1324,7 @@ Overlay::ImGuiKeyToWin32VirtualKey(winKey, vk);
 - 优先检查 `RExtPlugins/Logs/<PluginId>/` 下的滚动日志；
 - Hook 失败先确认 `RemoteClassInitManager::InitModuleClass()` 和 `InitHookGroup()` 的返回；
 - Overlay 不显示时先区分“注册被队列拒绝”“DrawCallback 未执行”和“没有帧工作”；
+- Ogre 纹理不显示时先用 `GetOgreTextureInfo()` 区分 `Pending`、`Missing`、`Invalidated`、`Unsupported` 和 `Ready`；确认调用发生在游戏主线程/渲染线程，只有 `Ready` 才应提交绘制；
 - 输入异常时分别检查 InputManager 的设备/按键捕获状态、Overlay 的 `IsUIInteractive()`、窗口消息 `handled` 以及插件自己的 WndProc 优先级；
 - Config 回调没有执行时检查 RExtCore 主循环是否仍在冲刷、句柄是否已注销；
 - 发布前检查 SDK 内的 `SDK_DEPENDENCIES.md` 或 `SDK_DEPENDENCIES.zh-CN.md`，确认插件没有引入 SDK 未支持的第三方依赖。
